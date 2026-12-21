@@ -1,80 +1,58 @@
-# RideSync — React Native (Expo) Setup
+# RiderSync — local development
 
-## Project Structure
-```
-rn/
-├── App.tsx                         ← Entry point
-├── package.json                    ← All dependencies
-├── src/
-│   ├── navigation/AppNavigator.tsx ← Stack navigator
-│   ├── context/AppContext.tsx      ← Global state
-│   ├── components/BottomTabBar.tsx ← Custom bottom nav
-│   ├── screens/
-│   │   ├── LoginScreen.tsx
-│   │   ├── RegisterScreen.tsx
-│   │   ├── HomeScreen.tsx
-│   │   ├── CreateRideScreen.tsx    ← A/B routing + Discover tab
-│   │   ├── JoinRideScreen.tsx
-│   │   ├── MapScreen.tsx           ← react-native-maps + Quick Broadcast
-│   │   ├── FeedScreen.tsx
-│   │   ├── ProfileScreen.tsx
-│   │   └── HelpScreen.tsx
-│   └── utils/
-│       ├── botSimulator.ts         ← GPS bot simulation
-│       └── mockData.ts             ← Mock feed/garage data
+Start with [SECURITY_SETUP.md](SECURITY_SETUP.md). Never paste live credentials into tracked source files, app.json or this document.
+
+## Prerequisites
+
+- Node.js and npm compatible with Expo SDK 54
+- Java 21 and Maven
+- Android Studio with Android SDK and a connected device or emulator
+- Redis and either PostgreSQL or MySQL
+- Your own restricted Mapbox public token and, when required for SDK download, locally configured build credentials
+
+## 1. Configure local environment
+
+Copy the existing example to a local ignored file:
+
+```cmd
+copy .env.example .env
 ```
 
-## Quick Start
+On macOS or Linux: `cp .env.example .env`.
 
-1. **Create a new Expo project:**
-   ```bash
-   npx create-expo-app RideSync --template blank-typescript
-   cd RideSync
-   ```
+Set the public Mapbox token and trusted API/WebSocket URLs locally. Never put a secret download token in an EXPO_PUBLIC_ variable. Use native build tooling or a CI secret environment for download credentials.
 
-2. **Copy all files from this `/rn/` folder** into your project root.
+Configure the backend process variables listed in [SECURITY_SETUP.md](SECURITY_SETUP.md), including a fresh JWT secret, database connection, Redis URL and database profile. Start Redis and your database first.
 
-3. **Install dependencies:**
-   ```bash
-   npx expo install expo-linear-gradient react-native-maps \
-     react-native-safe-area-context react-native-screens \
-     react-native-gesture-handler react-native-svg \
-     lucide-react-native \
-     @react-navigation/native @react-navigation/native-stack \
-     @react-navigation/bottom-tabs
-   ```
+## 2. Start the backend
 
-4. **For Maps on Android** — add your Google Maps API key to `app.json`:
-   ```json
-   {
-     "expo": {
-       "android": {
-         "config": {
-           "googleMaps": {
-             "apiKey": "YOUR_GOOGLE_MAPS_API_KEY"
-           }
-         }
-       }
-     }
-   }
-   ```
+From the repository root:
 
-5. **Run:**
-   ```bash
-   npx expo start
-   ```
+```bash
+cd backend
+mvn spring-boot:run
+```
 
-## Key Features
-- 🗺️  Live GPS map with bot simulation (Mumbai → Pune route)
-- ⚡  Quick Broadcast panel (Fuel Up, Traffic, Accident, etc.)
-- 🆘  SOS emergency button with group broadcast
-- 💬  Slide-up group chat with quick replies
-- 🛣️  Create Ride with A/B waypoint routing + Discover past rides
-- 📊  Feed, Profile, Help screens with full dark theme
+## 3. Start the mobile app
 
-## Theme
-- Background: `#0D0D0D`
-- Surface:    `#1A1A1A`
-- Accent:     `#FF6B00` (orange)
-- Green:      `#1D9E75`
-- Border:     `#2C2C2C`
+In a separate terminal from the project root:
+
+```bash
+npm ci
+npx expo run:android
+```
+
+For subsequent JavaScript development, use `npx expo start` with the installed native development build. Standard Expo Go is not sufficient for the native Mapbox integration.
+
+Local cleartext HTTP and development OTP are explicit isolated-development opt-ins only; see the security guide. Never expose these modes publicly. Real-device background location and group navigation must be tested before any release.
+
+## 4. Validate changes
+
+```bash
+npm audit --omit=dev
+npx expo install --check
+```
+
+Run `mvn test` from the backend directory. Test the Android build and the authentication, WebSocket, location permissions, reconnection and SOS flows on real devices. Dependency updates may require additional compatibility work.
+
+[Return to the project overview](README.md)
