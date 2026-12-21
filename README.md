@@ -1,142 +1,121 @@
-# RideSync
+<div align="center">
 
-**Security hardening:** Before running the application, read [SECURITY_SETUP.md](SECURITY_SETUP.md). No live credentials are included in the current main revision. Previous commits and other branches may still contain old credentials. Production OTP verification remains unimplemented; never deploy development authentication publicly.
+[![RiderSync – live group ride coordination](https://raw.githubusercontent.com/Mohit-Jain-God/Mohit-Jain-God/main/assets/ridersync.svg)](#system-architecture)
 
-RideSync is an industry-grade, real-time group ride coordination and navigation platform designed for motorcycle and automotive enthusiasts. It combines distributed personal turn-by-turn navigation with centralized real-time telemetry, allowing groups of riders to track each other at 60fps while following a unified route.
+# RiderSync
 
-Built with an architecture modeled after industry leaders like Strava and Waze, RideSync is highly resilient to network drops, background OS constraints, and erratic GPS signals.
+### Real-time group navigation, location sharing and ride safety
 
----
+A React Native and Spring Boot engineering project built around a simple question: **How can a group of riders stay connected when their routes, speeds and network conditions change?**
 
-## 🌟 Core Features
+![React Native](https://img.shields.io/badge/React_Native-0B1220?style=for-the-badge&logo=react&logoColor=61DAFB)
+![Expo](https://img.shields.io/badge/Expo_SDK_54-161B22?style=for-the-badge&logo=expo)
+![Java](https://img.shields.io/badge/Java_21-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white)
+![Spring Boot](https://img.shields.io/badge/Spring_Boot-6DB33F?style=for-the-badge&logo=springboot&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis&logoColor=white)
+![Mapbox](https://img.shields.io/badge/Mapbox-101827?style=for-the-badge&logo=mapbox)
 
-### 1. Distributed Personal Navigation
-*   **Waze-Style 3D Cockpit:** Features a custom Google Maps-style navigation puck (white base, rotating blue triangle) that perfectly tracks your heading, combined with an orbiting orange arrow that continuously points toward your destination.
-*   **Route Snapping:** Followers automatically download the leader's exact geometric path and use Waypoint Forcing to snap their personal Mapbox turn-by-turn navigation engine to the leader's scenic route.
-*   **Independent Turn-by-Turn:** Voice prompts and maneuver instructions are calculated locally on each device, preventing network latency or desynchronization from causing missed turns.
+[Architecture](#system-architecture) · [Key features](#key-features) · [Getting started](#getting-started) · [Security](SECURITY_SETUP.md) · [About the developer](https://github.com/Mohit-Jain-God)
 
-### 2. Real-Time Telemetry Matrix (60 FPS)
-*   **High-Frequency Tracking:** GPS updates are broadcast to the pack every few seconds via STOMP WebSockets.
-*   **Smooth Interpolation:** Other riders' avatars are rendered on the GPU and smoothly interpolated between data points, preventing "stuttering" even on spotty networks.
-*   **The "Lobby" Overview:** A smart camera mode that calculates a bounding box to show you, the leader, and the route the moment you join.
+</div>
 
-### 3. Bulletproof Background Tracking
-*   **Headless Task Engine:** Uses Expo's `TaskManager` to run a headless JavaScript thread when the screen is off or the app is minimized, preventing Android Doze from killing the tracker.
-*   **Hybrid Transmission:** Automatically switches from WebSockets to authenticated HTTP POST requests when backgrounded to conserve battery and bypass OS socket restrictions.
-*   **Offline Queueing (The "Tunnel" Fix):** If cellular service drops, background points are queued locally in `AsyncStorage` and batch-flushed to the server immediately upon reconnection.
-*   **Client-Side Filtering:** Automatically drops bouncy GPS signals with an accuracy radius > 30m to prevent riders from "teleporting" into buildings when stopped at traffic lights.
+## The problem
 
-### 4. Safety & Communication
-*   **Instant SOS:** A one-touch SOS button that instantly broadcasts exact coordinates to all riders, rendering a high-priority alert.
-*   **Hazard Markers:** Riders can drop native Mapbox `PointAnnotation` markers for road hazards, instantly syncing to all other screens via WebSockets.
+On a group ride, riders can lose track of one another, take different routes, or lose connectivity. RiderSync brings navigation and group coordination together, with live positions, a shared route and safety-related alerts.
 
----
+## Key features
 
-## 🏗️ Technical Architecture
+| Capability | How it works |
+| --- | --- |
+| Live rider positions | STOMP WebSocket location broadcasts and map marker interpolation |
+| Shared route coordination | Mapbox navigation, route geometry and waypoint-aware routing |
+| Background tracking | Expo location tasks and authenticated HTTP fallback |
+| Temporary network loss | Local telemetry queue with retry on reconnection |
+| SOS and road hazards | Location-based group alerts and map annotations |
+| GPS quality filtering | Accuracy checks and geospatial calculations using Turf.js |
+| Backend telemetry | Redis caching and deduplication alongside relational persistence |
 
-### Frontend (React Native & Expo)
-*   **Framework:** React Native with Expo Custom Dev Client (EAS)
-*   **Mapping Engine:** `@rnmapbox/maps` (Native Mapbox SDK wrapper)
-*   **Geo-Spatial Math:** `@turf/turf` (for real-time bearing and distance calculations)
-*   **Networking:** Axios (REST) + `sockjs-client` & `@stomp/stompjs` (WebSockets)
-*   **State Management:** React Context API
+## System architecture
 
-### Backend (Spring Boot)
-*   **Framework:** Java 21 & Spring Boot 3.x
-*   **Real-Time Broker:** Spring WebSocket STOMP Broker
-*   **In-Memory Cache:** Redis (Used as a high-speed ingestion layer to prevent database thrashing from 60fps telemetry floods).
-*   **Database:** PostgreSQL (with JSONB support for route geometries)
-*   **Security:** JWT-based authentication via Spring Security (securing both REST and STOMP channels).
-
----
-
-## 🛠️ Prerequisites & Installation
-
-### What You Need to Download
-To run this project locally, you must install the following specific versions:
-
-1.  **Node.js:** v18.x or v20.x (LTS recommended)
-2.  **Java Development Kit (JDK):** Version 21
-3.  **Redis:** Running locally on port `6379`
-4.  **PostgreSQL:** Running locally on port `5432`
-5.  **Expo CLI:** Install globally via `npm install -g expo-cli`
-6.  **Android Studio:** Required for the Android SDK and emulators (or a physical Android device for real-world testing).
-
-### 1. Environment Configuration
-
-Create a `.env` file in the root of the project. You must supply your own Mapbox tokens and configure the backend URLs based on your network.
-
-```env
-# Mapbox Tokens (Required for Maps to render)
-MAPBOX_PUBLIC_TOKEN=<CONFIGURE_LOCALLY>
-MAPBOX_SECRET_TOKEN=<CONFIGURE_LOCALLY>
-EXPO_PUBLIC_MAPBOX_TOKEN=${MAPBOX_PUBLIC_TOKEN}
-
-# Backend Network Configuration
-# For local dev on emulator: http://10.0.2.2:8082/api/v1
-# For local dev on physical device: http://YOUR_WIFI_IP:8082/api/v1
-# For production/ngrok: https://your-ngrok-url.ngrok-free.app/api/v1
-EXPO_PUBLIC_API_BASE_URL=http://192.168.0.107:8082/api/v1
-
-# WebSocket Configuration
-# Local dev: ws://YOUR_WIFI_IP:8082/ws
-# Production/ngrok: wss://your-ngrok-url.ngrok-free.app/ws
-EXPO_PUBLIC_WS_URL=ws://192.168.0.107:8082/ws
+```mermaid
+flowchart LR
+  A["Rider A: React Native"] <-->|REST / STOMP| C["Spring Boot API"]
+  B["Rider B: React Native"] <-->|REST / STOMP| C
+  C --> D[("Redis")]
+  C --> E[("PostgreSQL / MySQL")]
+  A --> F["Mapbox + Turf.js"]
+  B --> F
+  C --> G["Location and safety events"]
+  G --> C
 ```
 
-### 2. Starting the Backend (Spring Boot)
+### Engineering decisions
 
-Navigate to the `backend` directory and start the server. It will automatically connect to Redis and PostgreSQL.
+- **Real-time vs. persistence:** WebSocket messages distribute location events while Redis supports fast transient telemetry; the relational database handles persistent application state.
+- **Mobile constraints:** Background location tasks, HTTP fallback, local queueing and GPS filtering address intermittent connectivity and noisy samples.
+- **Map rendering:** Interpolating received coordinates gives smoother visual movement without requiring every animation frame to be a server update.
+- **Security:** JWT-based backend authentication, environment-based configuration and restricted map credentials. The development OTP mechanism is not production authentication.
+
+## Technology stack
+
+| Layer | Technologies |
+| --- | --- |
+| Mobile | React Native, Expo, TypeScript, React Navigation |
+| Maps & geospatial | Mapbox native SDK, Turf.js, Expo Location |
+| Backend | Java 21, Spring Boot, Spring Security, Spring Data JPA |
+| Real-time | STOMP, WebSockets, SockJS, REST |
+| Data | Redis, PostgreSQL or MySQL, Flyway |
+| Build | npm, Maven, Android native development build |
+
+## Project layout
+
+```text
+Rider-Sync/
+├── src/             # Mobile features, networking, navigation and utilities
+├── backend/         # Spring Boot API, WebSockets and persistence
+├── assets/          # Application assets
+├── app.config.js    # Expo build configuration
+├── .env.example     # Safe environment template
+├── SETUP.md         # Local development guide
+└── SECURITY_SETUP.md
+```
+
+## Getting started
+
+This repository is a development snapshot. Install Node.js compatible with Expo SDK 54, Java 21, Maven, Android Studio, Redis and PostgreSQL or MySQL. You will also need your own properly restricted Mapbox credentials.
+
+1. Clone this repository.
+2. Copy `.env.example` to a local `.env` and configure the environment according to [SECURITY_SETUP.md](SECURITY_SETUP.md).
+3. Start Redis and the chosen database. Configure the backend environment before launching it.
 
 ```bash
 cd backend
-# On Windows
-gradlew bootRun
-# On Mac/Linux
-./gradlew bootRun
-```
-*The backend will run on port `8082`.*
-
-### 3. Starting the Frontend (React Native)
-
-Open a new terminal, install dependencies, and start the Expo bundler.
-
-```bash
-# Install dependencies
-npm install
-
-# Start the Expo development server
-npx expo start --clear
+mvn spring-boot:run
 ```
 
-### 4. Running on a Device
-Because this app relies heavily on native Mapbox libraries and background execution tasks, **it cannot run in the standard "Expo Go" app.** You must compile a Custom Dev Client.
+In another terminal at the project root:
 
-To run it on a connected Android device or emulator:
 ```bash
+npm ci
 npx expo run:android
 ```
 
+Native Mapbox libraries require a development build, rather than standard Expo Go. Refer to [SETUP.md](SETUP.md) for the local configuration steps.
+
+## Security and project status
+
+RiderSync is an evolving engineering prototype, not a certified emergency service or production-ready navigation platform. Performance, background delivery and safety behavior require real-device validation. Production OTP delivery and verification remain unimplemented.
+
+This repository began as a clean source snapshot. Keep private credentials out of tracked files, revoke previously exposed keys, review dependency advisories and use secure transport. Do not deploy development authentication publicly.
+
+[Security configuration and release checklist](SECURITY_SETUP.md) · [Engineering case study](https://github.com/Mohit-Jain-God/Mohit-Jain-God/blob/main/projects/ridersync.md)
+
 ---
 
-## 🚀 Building for Production (Real-World Testing)
+<div align="center">
 
-To test the background headless tasks and AppOps location permissions accurately, you must build a standalone Release APK and test it on the road using a tunneling service like Ngrok.
+Built by **Mohit Jain** · MCA @ VESIT
 
-**1. Start Ngrok:**
-```bash
-ngrok http 8082
-```
+[GitHub profile](https://github.com/Mohit-Jain-God) · [LinkedIn](https://linkedin.com/in/mohit-jain-5b7194281)
 
-**2. Update `.env`:**
-Change `EXPO_PUBLIC_API_BASE_URL` to `https://<ngrok-id>.ngrok-free.app/api/v1`
-Change `EXPO_PUBLIC_WS_URL` to `wss://<ngrok-id>.ngrok-free.app/ws`
-
-**3. Compile the Release APK:**
-```bash
-npx expo run:android --variant release
-```
-*This command injects the required `ACCESS_BACKGROUND_LOCATION` manifest permissions configured in `app.json`.*
-
-**4. The Field Test:**
-Install the APK on multiple phones. Verify that the Google Maps puck rotates correctly, verify that SOS alerts broadcast instantly, and verify that the background tracker successfully flushes its offline queue after driving through a cellular dead zone.
+</div>
