@@ -9,13 +9,13 @@
 5. Browser CORS / SockJS cross-origin support requires an explicit comma-separated `APP_ALLOWED_ORIGINS` of trusted origins. Native clients should be tested with the chosen backend transport.
 6. A real server-side OTP delivery/verification provider is not implemented. The default server rejects OTP login until configured. For isolated development only, explicitly enable `APP_DEV_OTP_ENABLED=true` and supply a six-digit `APP_DEV_OTP` privately. This shared test code does NOT verify phone ownership. Do not expose this mode to external users.
 
-## Before public release
+## Before a production deployment
 
 - Rotate/revoke previously committed Mapbox secret and other affected credentials, including the backend JWT signing secret and database credentials where they were used. Replace restricted client keys with fresh credentials and apply provider restrictions.
-- Review all historical branches, pull requests and tags; use a clean public repository or an approved history-rewrite workflow. This commit does not purge history.
+- This repository was initialized from a clean source snapshot; older private repositories and their historical pull request refs must remain private. Publishing this repository does not remove or revoke credentials from those histories.
 - Run dependency vulnerability scanning against the exact lockfile and Maven dependency tree; apply and test compatible security updates.
 - Run Maven tests and test the Android development build with two real devices; confirm STOMP authentication, membership denial, authorized location updates, logout, SOS and navigation.
 - Replace development OTP with real single-use OTP, expiration, rate limits, replay protection and account recovery. Test refresh rotation/revocation, socket expiry and membership revocation, transport TLS, location retention and access policies, abuse throttling and GDPR/privacy controls.
-- Keep source private until these checks are complete.
+- Do not expose a production backend or use the application as a safety-critical service until these checks are complete. Public source availability is not a production security certification.
 
 No credentials are included in this document.
