@@ -1,0 +1,17 @@
+<USER_REQUEST>
+The reason the AI failed to replicate the Google Maps feel is that it likely tried to mix Imperative camera commands (cameraRef.current.setCamera(...)) with React's render cycle. In React Native Mapbox, doing this creates a tug-of-war, and the camera usually just resets to a top-down 2D view.
+
+To get that exact 3D, heading-locked, bottom-heavy cockpit view from your screenshot, you must rely entirely on Mapbox's Declarative Tracking State.
+
+Here is the exact, deep-dive code to fix this once and for all.
+
+Step 1: The "Tracking Lock" State
+You need a state variable that tells Mapbox, "I am actively driving, lock the camera." If the user drags the map with their finger, Mapbox will break this lock automatically. We need to catch that.
+
+Add this state to your MapScreen.tsx:
+
+TypeScript
+// This is the master switch for the Google Maps perspective
+const [isTrackingLocked, setIsTrackingLocked] = useState(true);
+Step 2: The Perfect <Mapbox.Camera> Configuration
+<truncated 3926 bytes>

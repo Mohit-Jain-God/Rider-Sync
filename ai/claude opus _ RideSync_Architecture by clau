@@ -1,0 +1,537 @@
+# 🗺️ RideSync — Graphify Architecture Analysis
+> Source: `graphify-out/graph.json` · 398 nodes · 397 edges · 93 communities  
+> Stack: **React Native (Expo)** ↔ **Spring Boot 3 / Java** · Real-time via **STOMP/WebSocket** · Maps via **Mapbox**
+
+---
+
+## 📊 At a Glance
+
+| Metric | Value |
+|--------|-------|
+| Total Graph Nodes | 398 |
+| Total Edges | 397 |
+| Communities Detected | 93 |
+| Source Files Analyzed | 117 files (~179K words) |
+| Extraction Confidence | 80% EXTRACTED · 20% INFERRED |
+| Mobile Framework | React Native (Expo SDK) |
+| Backend Framework | Spring Boot 3 (Java) |
+| Real-Time Protocol | STOMP over WebSocket (SockJS) |
+| Maps & Navigation | Mapbox GL / Navigation SDK |
+| State Management | React Context API (3 providers) |
+| Persistence | JPA + PostgreSQL + Redis |
+| Security | JWT + Spring Security |
+
+---
+
+## 🏗️ High-Level System Architecture
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                   MOBILE APP (React Native / Expo)          │
+│                                                             │
+│  App.tsx                                                    │
+│   └── GestureHandlerRootView                                │
+│        └── SafeAreaProvider                                 │
+│             └── AuthProvider ─── AuthContext                │
+│                  └── RideProvider ─── RideContext           │
+│                       └── AppProvider ─── AppContext        │
+│                            └── NavigationContainer          │
+│                                 └── AppNavigator            │
+│                                      └── [11 Screens]       │
+└─────────────────────────────────────────────────────────────┘
+          │  REST (Axios/fetch)      │  STOMP/WebSocket
+          ▼                          ▼
+┌──────────────────────────────────────────────────────────────┐
+│                 SPRING BOOT BACKEND                          │
+│                                                             │
+│  Security: JwtAuthFilter → SecurityConfig                   │
+│  Config:   WebSocketConfig · RedisConfig · AsyncConfig      │
+│                                                             │
+│  Controllers:                                               │
+│   AuthController · UserController · RideController          │
+│   LocationController · ChatController · SafetyController    │
+│   HazardController · RideLifecycleController                │
+│   RideStoryController                                       │
+│                                                             │
+│  Services (God Nodes):                                      │
+│   RideServiceImpl (12 edges) · LocationServiceImpl (8)      │
+│   StompClientService (13 edges) · UserServiceImpl (6)       │
+│   SafetyServiceImpl · ChatServiceImpl · RideArchiveServiceImpl│
+│                                                             │
+│  Persistence:                                               │
+│   PostgreSQL (JPA entities) + Redis (pub/sub cache)         │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 📱 Mobile App Layer
+
+### Entry Point — `App.tsx`
+```
+App.tsx
+ ├── import MapboxConfig        ← initializes Mapbox token early
+ ├── import backgroundLocationTask ← registers Expo TaskManager
+ └── Provider Stack (outermost → innermost):
+      AuthProvider → RideProvider → AppProvider → NavigationContainer
+```
+
+### Context Providers (`src/context/`)
+
+| Provider | File | Responsibility |
+|----------|------|----------------|
+| `AuthProvider` | `AuthContext.tsx` | JWT tokens, login state, `requestAcrossApiCandidates()` multi-host fallback |
+| `RideProvider` | `RideContext.tsx` | Current ride state, active ride ID |
+| `AppProvider` | `AppContext.tsx` | App-wide flags, `useApp()` hook consumed by WebSocket layer |
+
+> **Key insight from Graphify:** `useRideSocket()` calls `useApp()` — the WebSocket layer is coupled to AppContext for connection lifecycle management.
+
+---
+
+### Navigation — `src/navigation/AppNavigator.tsx`
+
+Linear native stack (no tabs at root). 11 screens, all headers hidden, dark background `#0D0D0D`.
+
+```mermaid
+graph LR
+  Login --> Register
+  Login --> Home
+  Home --> CreateRide
+  Home --> JoinRide
+  Home --> Map
+  Home --> Feed
+  Home --> Profile
+  Home --> Help
+  Map --> RideSummary
+  Feed --> RideDetail
+```
+
+| Screen Name | Route | Source Location |
+|-------------|-------|-----------------|
+| `Login` | `/Login` | `features/auth/screens/LoginScreen.tsx` |
+| `Register` | `/Register` | `features/auth/screens/RegisterScreen.tsx` |
+| `Home` | `/Home` | `screens/HomeScreen.tsx` |
+| `CreateRide` | `/CreateRide` | `features/ride/screens/CreateRideScreen.tsx` ⭐ 46KB |
+| `JoinRide` | `/JoinRide` | `features/ride/screens/JoinRideScreen.tsx` |
+| `Map` | `/Map` | `features/map/screens/MapScreen.tsx` |
+| `RideSummary` | `/RideSummary` | `features/ride/screens/RideSummaryScreen.tsx` |
+| `Feed` | `/Feed` | `features/feed/screens/CommunityFeedScreen.tsx` |
+| `RideDetail` | `/RideDetail` | `features/feed/screens/RideDetailScreen.tsx` |
+| `Profile` | `/Profile` | `screens/ProfileScreen.tsx` |
+| `Help` | `/Help` | `screens/HelpScreen.tsx` |
+
+---
+
+### Feature Modules (`src/features/`)
+
+```
+src/features/
+ ├── auth/          ← Login + Register screens
+ ├── map/           ← Core navigation experience (most complex)
+ │   ├── screens/   MapScreen.tsx
+ │   ├── components/
+ │   │   ├── NavigationHUD.tsx        (26KB — largest component)
+ │   │   ├── NavigationDirectionBanner.tsx
+ │   │   ├── GroupMatrixSheet.tsx     (10KB)
+ │   │   ├── RidersLayer.tsx          (Mapbox markers for all riders)
+ │   │   └── SelfEmojiMarker.tsx      (current user emoji pin)
+ │   └── hooks/
+ │       ├── useLocation.ts           (GPS + Expo Location)
+ │       ├── useNavigation.ts         (Mapbox turn-by-turn)
+ │       ├── useNavigationCamera.ts   (camera follow logic)
+ │       ├── useRiderInterpolation.ts (smooth position animation)
+ │       └── useRoute.ts             (route planning + snapping)
+ ├── ride/          ← Create · Join · Summary
+ ├── feed/          ← Community Feed · Ride Detail
+ ├── chat/          ← (screens folder present)
+ └── safety/        ← (screens folder present)
+```
+
+---
+
+### API Layer (`src/api/`)
+
+#### REST — `src/api/rest/client.ts`
+- `getFreshApiBaseUrls()` — tries multiple LAN candidate URLs
+- `getPreferredApiBaseUrl()` → calls `getApiBaseUrl()` from `networkConfig.ts`
+- Multi-host fallback pattern: `requestAcrossApiCandidates()`
+
+#### WebSocket — `src/api/websocket/`
+
+| File | Role |
+|------|------|
+| `StompClient.ts` | Low-level STOMP client over SockJS, connection management, retry logic |
+| `useRideSocket.ts` | React hook — subscribes to ride topics, dispatches position + status updates |
+
+> **Graphify God Node:** `StompClientService` has **13 edges** — the most connected node in the entire graph. The real-time layer is the architectural spine.
+
+---
+
+### Shared Utilities (`src/utils/`)
+
+| File | Purpose |
+|------|---------|
+| `networkConfig.ts` | `getApiBaseUrlCandidates()` (7 edges — cross-community bridge) · LAN IP resolution |
+| `MapboxConfig.ts` | Mapbox access token initialization |
+| `geoUtils.ts` | Haversine distance, bearing calculations |
+| `mockData.ts` | Dev-only seed data |
+| `botSimulator.ts` | Simulated follower bot for local testing |
+
+### Shared Components (`src/components/`)
+- `BottomTabBar.tsx` — calls `useNavigation()` hook (Graphify flagged: wired to **map's** `useNavigation`, not React Navigation's — potential confusion point)
+
+### Global Hooks (`src/hooks/`)
+- `useSocketHealth.ts` — monitors STOMP connection health
+
+### Background Tasks (`src/tasks/`)
+- `backgroundLocationTask.ts` — Expo `TaskManager` background GPS broadcasting
+
+---
+
+## ☕ Backend Layer (Spring Boot 3)
+
+### Package Structure
+```
+com.ridesync/
+ ├── RideSyncApplication.java     ← @SpringBootApplication entry
+ ├── config/
+ │   ├── SecurityConfig.java      ← JWT filter chain, CORS, route permits
+ │   ├── WebSocketConfig.java     ← STOMP endpoint + message broker config
+ │   ├── RedisConfig.java         ← Redis connection + pub/sub
+ │   └── AsyncConfig.java         ← @EnableAsync thread pool
+ ├── security/
+ │   ├── JwtAuthFilter.java       ← OncePerRequestFilter, token extraction
+ │   └── RequestLoggerFilter.java ← HTTP request audit logging
+ ├── common/
+ │   └── GlobalExceptionHandler  ← @ControllerAdvice, ApiResponse wrapper
+ ├── api/
+ │   └── websocket/
+ │       └── Hazard.java          ← WebSocket hazard broadcast DTO
+ └── domain/                      ← Feature-sliced DDD packages
+      ├── auth/
+      ├── user/
+      ├── ride/
+      ├── location/
+      ├── chat/
+      ├── feed/
+      ├── safety/
+      └── lifecycle/
+```
+
+### Domain Modules
+
+#### `domain/ride/` — Core Ride Domain
+```
+RideController.java         ← REST: create · join · start · end · status
+├── dto/
+│   ├── CreateRideRequest
+│   ├── JoinRideRequest
+│   ├── UpdateRouteRequest
+│   ├── RideResponse
+│   ├── RideMemberResponse
+│   ├── RideStatsDto
+│   ├── WaypointDto
+│   └── RideRouteUpdate
+├── entity/
+│   ├── Ride.java           ← @Entity: id, code, status, leader, members
+│   ├── RideMember.java     ← @Entity: userId, rideId, role (LEADER/FOLLOWER)
+│   └── RideHistory.java    ← @Entity: archived ride snapshot
+├── repository/
+│   ├── RideRepository
+│   ├── RideMemberRepository (6 edges — heavily used)
+│   └── RideHistoryRepository
+└── service/
+    ├── RideService.java        ← interface (10 edges)
+    ├── RideServiceImpl.java    ← implementation (12 edges — GOD NODE)
+    ├── RideArchiveService.java ← interface
+    └── impl/RideArchiveServiceImpl.java
+```
+
+#### `domain/location/` — GPS & Hazard Tracking
+```
+LocationController.java     ← REST: update position, get members' positions
+HazardController.java       ← REST: report road hazard
+SafetyController.java       ← REST: SOS triggers
+├── dto/  (RiderPositionMessage, LocationUpdateEvent, SafetyEventMessage)
+├── entity/ (LocationEvent, SafetyEvent, Hazard)
+├── event/  (Spring ApplicationEvent for async location updates)
+├── repository/ (LocationRepository, SafetyRepository)
+└── service/
+    ├── LocationService.java        ← interface (7 edges)
+    ├── LocationServiceImpl.java    ← implementation (8 edges — GOD NODE)
+    ├── SafetyService.java
+    └── SafetyServiceImpl.java
+```
+
+#### `domain/auth/` — Authentication
+```
+AuthController.java
+└── dto/
+    ├── OtpRequest
+    ├── OtpVerifyRequest
+    └── RefreshRequest
+```
+
+#### `domain/user/`
+```
+UserController.java
+UserService.java / UserServiceImpl.java (6 edges — GOD NODE)
+UserRepository.java
+UpdateProfileRequest · UserProfileResponse
+```
+
+#### `domain/chat/`
+```
+ChatController.java
+ChatService.java / ChatServiceImpl.java
+ChatRepository.java
+ChatMessage.java (entity)
+ChatMessageDto
+```
+
+#### `domain/feed/` — Ride Stories
+```
+RideStoryController.java
+RideStoryService / RideStoryServiceImpl
+RideStoryRepository
+RideStory.java · RideStoryDto
+```
+
+#### `domain/lifecycle/` — Ride State Machine
+```
+RideLifecycleController.java   ← status transitions: WAITING→ACTIVE→ENDED
+└── cron/
+    └── RideSweeperCron.java   ← @Scheduled cleanup of stale rides
+```
+
+#### `domain/safety/` — Safety Engine
+```
+SafetyEngine.java              ← SOS detection + alert routing
+SafetyService / SafetyServiceImpl
+SafetyRepository
+SafetyEvent.java · SafetyEventMessage
+```
+
+---
+
+## ⚡ Real-Time Architecture (STOMP/WebSocket)
+
+This is the **architectural spine** of RideSync. The `StompClientService` (13 edges) is the #1 most-connected node.
+
+```
+MOBILE                              BACKEND
+──────                              ───────
+StompClient.ts                      WebSocketConfig.java
+  └── connect(brokerWsUrl)    ────► @EnableWebSocketMessageBroker
+       └── SUBSCRIBE topics         /topic/ride/{rideId}/positions
+                                    /topic/ride/{rideId}/status
+                                    /topic/ride/{rideId}/chat
+                                    /topic/ride/{rideId}/safety
+
+useRideSocket.ts
+  ├── useApp()   ← AppContext (connection lifecycle)
+  └── subscriptions:
+       ├── RiderPositionMessage   → updates RidersLayer.tsx markers
+       ├── RideStatus broadcast   → triggers navigation start (ACTIVE)
+       ├── ChatMessageDto         → in-ride chat
+       └── SafetyEventMessage     → SOS alerts
+
+NetworkConfig.ts
+  ├── getApiBaseUrlCandidates()  ← LAN IP candidates (7 edges, bridge node)
+  ├── deriveBrokerWsUrl()
+  └── deriveSockJsUrl()
+```
+
+### WebSocket URL Resolution Chain
+```
+getApiBaseUrlCandidates()
+        │
+        ▼
+getFreshApiBaseUrls()          ← REST client startup
+getPreferredApiBaseUrl()       ← cached winner
+        │
+        ▼
+deriveBrokerWsUrl()            ← ws://[ip]:8080/ws
+deriveSockJsUrl()              ← http://[ip]:8080/ws (SockJS fallback)
+        │
+        ▼
+StompClient.ts  → connects     requestAcrossApiCandidates()
+                               (AuthContext — tries all candidates in parallel)
+```
+
+---
+
+## 🔐 Security Architecture
+
+```
+HTTP Request
+     │
+     ▼
+RequestLoggerFilter   ← audit log every request
+     │
+     ▼
+JwtAuthFilter         ← extract Bearer token → validate → set SecurityContext
+     │
+     ▼
+SecurityConfig        ← permit: /auth/**, /ws/**
+                         require auth: everything else
+     │
+     ▼
+Controller
+```
+
+---
+
+## 🧠 God Nodes (Most Critical Components)
+
+> Graphify ranks these by edge count — highest risk if modified
+
+| Rank | Node | Edges | Layer | Risk |
+|------|------|-------|-------|------|
+| 1 | `StompClientService` | 13 | Backend WebSocket | 🔴 CRITICAL |
+| 2 | `RideServiceImpl` | 12 | Backend Service | 🔴 CRITICAL |
+| 3 | `RideService` | 10 | Backend Interface | 🟠 HIGH |
+| 4 | `LocationServiceImpl` | 8 | Backend Service | 🟠 HIGH |
+| 5 | `RideController` | 8 | Backend Controller | 🟠 HIGH |
+| 6 | `LocationService` | 7 | Backend Interface | 🟡 MEDIUM |
+| 7 | `getApiBaseUrlCandidates()` | 7 | Mobile Utils | 🟡 MEDIUM |
+| 8 | `GeographyUtils` | 6 | Backend Utility | 🟡 MEDIUM |
+| 9 | `RideMemberRepository` | 6 | Backend Data | 🟡 MEDIUM |
+| 10 | `UserServiceImpl` | 6 | Backend Service | 🟡 MEDIUM |
+
+---
+
+## 🔗 Surprising Cross-Community Bridges (Graphify Insights)
+
+These connections span community boundaries — invisible without the graph:
+
+1. **`requestAcrossApiCandidates()` → `getApiBaseUrlCandidates()`**  
+   `AuthContext.tsx` → `networkConfig.ts`  
+   Auth context directly calls network config's URL resolution — auth and network are tightly coupled.
+
+2. **`getFreshApiBaseUrls()` → `getApiBaseUrlCandidates()`**  
+   `rest/client.ts` → `networkConfig.ts`  
+   REST client shares the same URL discovery as auth.
+
+3. **`useRideSocket()` → `useApp()`**  
+   `useRideSocket.ts` → `AppContext.tsx`  
+   WebSocket hook depends on AppContext — socket lifecycle tied to app-level state.
+
+4. **`BottomTabBar()` → `useNavigation()`**  
+   `BottomTabBar.tsx` → `features/map/hooks/useNavigation.ts`  
+   ⚠️ The shared tab bar imports the **map-specific** navigation hook, not React Navigation's `useNavigation`. Potential confusion / naming collision.
+
+---
+
+## ⚠️ Architecture Gaps (Graphify Knowledge Gaps)
+
+| Issue | Affected Nodes | Action |
+|-------|---------------|--------|
+| **24 isolated nodes** | `Hazard`, `OtpRequest`, `OtpVerifyRequest`, `RefreshRequest`, `ChatMessage` +19 | Missing edges — document connections |
+| **Low cohesion Community 0** (0.09) | `AuthController`, `RideController`, `UserController` cluster | Consider splitting REST controllers into focused modules |
+| **Low cohesion Community 1** (0.11) | `RideServiceImpl`, `RideMemberRepository` | Service doing too many things |
+| **Low cohesion Community 2** (0.13) | `LocationServiceImpl`, `GlobalExceptionHandler`, `catch()` | Mixed concerns in one community |
+| **`BottomTabBar` → map `useNavigation`** | `BottomTabBar.tsx` | Rename or separate map hook to avoid collision with RN `useNavigation` |
+
+---
+
+## 📁 Full File Map
+
+```
+RideSync/
+├── App.tsx                              ← Root entry point
+├── index.ts / index.js                  ← Expo entry wrappers
+├── src/
+│   ├── api/
+│   │   ├── rest/client.ts               ← Axios REST client + URL fallback
+│   │   └── websocket/
+│   │       ├── StompClient.ts           ← STOMP connection (GOD NODE)
+│   │       └── useRideSocket.ts         ← React hook for all WS subscriptions
+│   ├── components/
+│   │   └── BottomTabBar.tsx             ← Shared nav bar
+│   ├── context/
+│   │   ├── AuthContext.tsx              ← JWT auth + multi-host requests
+│   │   ├── RideContext.tsx              ← Active ride state
+│   │   └── AppContext.tsx              ← App-wide state (used by WS hook)
+│   ├── features/
+│   │   ├── auth/screens/
+│   │   │   ├── LoginScreen.tsx
+│   │   │   └── RegisterScreen.tsx
+│   │   ├── map/
+│   │   │   ├── screens/MapScreen.tsx    ← Core nav screen
+│   │   │   ├── components/
+│   │   │   │   ├── NavigationHUD.tsx   ← 26KB HUD (largest component)
+│   │   │   │   ├── NavigationDirectionBanner.tsx
+│   │   │   │   ├── GroupMatrixSheet.tsx
+│   │   │   │   ├── RidersLayer.tsx     ← All riders on map
+│   │   │   │   └── SelfEmojiMarker.tsx
+│   │   │   └── hooks/
+│   │   │       ├── useLocation.ts
+│   │   │       ├── useNavigation.ts
+│   │   │       ├── useNavigationCamera.ts
+│   │   │       ├── useRiderInterpolation.ts
+│   │   │       └── useRoute.ts
+│   │   ├── ride/screens/
+│   │   │   ├── CreateRideScreen.tsx    ← 46KB (largest screen)
+│   │   │   ├── JoinRideScreen.tsx
+│   │   │   └── RideSummaryScreen.tsx
+│   │   ├── feed/screens/
+│   │   │   ├── CommunityFeedScreen.tsx
+│   │   │   └── RideDetailScreen.tsx
+│   │   ├── chat/screens/
+│   │   └── safety/screens/
+│   ├── hooks/
+│   │   └── useSocketHealth.ts
+│   ├── navigation/
+│   │   └── AppNavigator.tsx
+│   ├── screens/
+│   │   ├── HomeScreen.tsx
+│   │   ├── ProfileScreen.tsx
+│   │   ├── HelpScreen.tsx
+│   │   └── FeedScreen.tsx
+│   ├── tasks/
+│   │   └── backgroundLocationTask.ts   ← Expo bg GPS task
+│   └── utils/
+│       ├── MapboxConfig.ts
+│       ├── networkConfig.ts            ← URL discovery (cross-community bridge)
+│       ├── geoUtils.ts
+│       ├── mockData.ts
+│       └── botSimulator.ts
+│
+└── backend/src/main/java/com/ridesync/
+    ├── RideSyncApplication.java
+    ├── config/
+    │   ├── SecurityConfig.java
+    │   ├── WebSocketConfig.java
+    │   ├── RedisConfig.java
+    │   └── AsyncConfig.java
+    ├── security/
+    │   ├── JwtAuthFilter.java
+    │   └── RequestLoggerFilter.java
+    ├── common/ (GlobalExceptionHandler, ApiResponse)
+    └── domain/
+        ├── auth/   (AuthController, OTP DTOs)
+        ├── user/   (UserController, UserService/Impl, UserRepository)
+        ├── ride/   (RideController, RideService/Impl, Ride, RideMember, RideHistory)
+        ├── location/ (LocationController, SafetyController, HazardController)
+        ├── chat/   (ChatController, ChatService/Impl, ChatMessage)
+        ├── feed/   (RideStoryController, RideStoryService/Impl)
+        ├── safety/ (SafetyEngine, SafetyService/Impl)
+        └── lifecycle/ (RideLifecycleController, RideSweeperCron)
+```
+
+---
+
+## 💡 Key Takeaways
+
+1. **Real-time is everything.** `StompClientService` (13 edges) is the heart of the app. The entire follower sync model flows through STOMP subscriptions.
+
+2. **`CreateRideScreen` (46KB) is the most complex screen** — it likely handles route planning, waypoint selection, and ride code generation all in one.
+
+3. **The network URL resolution is a critical path.** `getApiBaseUrlCandidates()` bridges 3 communities. A bug here breaks both REST and WebSocket connectivity.
+
+4. **Leader-Follower model is encoded in `RideMember.java`** with a `role` field (LEADER/FOLLOWER). Status transitions are managed by `RideLifecycleController` and swept by `RideSweeperCron`.
+
+5. **Background GPS is registered at startup** (`backgroundLocationTask.ts` imported in `App.tsx`) — this means location tracking is always initialized regardless of screen.
+
+6. **`BottomTabBar` imports the wrong `useNavigation`** — it uses the map feature's hook instead of React Navigation's, which is a naming collision to watch out for.

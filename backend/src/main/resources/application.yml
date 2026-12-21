@@ -1,0 +1,59 @@
+spring:
+  application:
+    name: ridesync-backend
+
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:mysql}
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: true
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration/{vendor}
+    baseline-on-migrate: true
+
+  # Redis
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+      timeout: 2000ms
+
+  # Jackson
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    default-property-inclusion: non_null
+
+# Server
+server:
+  port: ${PORT:8082}
+  servlet:
+    context-path: /
+
+# App Config
+app:
+  security:
+    allowed-origins: ${APP_ALLOWED_ORIGINS:}
+    dev-otp-enabled: ${APP_DEV_OTP_ENABLED:false}
+    dev-otp: ${APP_DEV_OTP:}
+  jwt:
+    secret: ${JWT_SECRET}
+    access-expiry-ms: 3600000       # 1 hour
+    refresh-expiry-ms: 2592000000   # 30 days
+  mapbox:
+    access-token: ${MAPBOX_TOKEN:}
+  location:
+    persist-every-nth: 5
+    redis-ttl-seconds: 30
+
+# Logging
+logging:
+  level:
+    com.ridesync: INFO
+    org.springframework.web.socket: INFO

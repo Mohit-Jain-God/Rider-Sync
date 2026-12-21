@@ -1,0 +1,51 @@
+{
+  "nodes": [
+    {
+      "id": "mohit_txt_mohit_jain",
+      "label": "Mohit Jain",
+      "file_type": "document",
+      "source_file": "Mohit.txt"
+    },
+    {
+      "id": "setup_md_ridesync",
+      "label": "RideSync",
+      "file_type": "document",
+      "source_file": "SETUP.md"
+    },
+    {
+      "id": "setup_md_react_native_expo",
+      "label": "React Native (Expo)",
+      "file_type": "document",
+      "source_file": "SETUP.md"
+    },
+    {
+      "id": "setup_md_google_maps_api",
+      "label": "Google Maps API",
+      "file_type": "document",
+      "source_file": "SETUP.md"
+    }
+  ],
+  "edges": [
+    {
+      "source": "setup_md_ridesync",
+      "target": "setup_md_react_native_expo",
+      "relation": "built_with",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "SETUP.md",
+      "weight": 1.0
+    },
+    {
+      "source": "setup_md_ridesync",
+      "target": "setup_md_google_maps_api",
+      "relation": "uses",
+      "confidence": "EXTRACTED",
+      "confidence_score": 1.0,
+      "source_file": "SETUP.md",
+      "weight": 1.0
+    }
+  ],
+  "hyperedges": [],
+  "input_tokens": 0,
+  "output_tokens": 0
+}

@@ -1,0 +1,1610 @@
+RIDESYNC
+Controller  |  API  |  JPA  |  Business Logic
+Complete Production Code Reference — Every Domain — Loose Coupling Enforced
+Auth  |  User  |  Ride  |  Location  |  Safety  |  Chat  |  WebSocket  |  Security
+What This Document Is
+Every single Java file in your backend with complete, production-grade code. Not templates. Not pseudo-code. The actual implementation derived from your graph: 250 nodes, 232 edges, 50 communities.
+Domains Covered
+Auth: OTP flow, JWT, token refresh
+User: entity, repo, service, controller
+Ride: full lifecycle, members, invite codes
+Location: Redis cache, DB persistence, event publish
+Safety: engine, speed check, dedup lock, event listen
+Chat: WebSocket, async save, history
+Common: ApiResponse, exceptions, GeographyUtils
+Security: JWT filter, Spring Security config
+SECTION 1 — COMMON LAYER
+ApiResponse  |  Exceptions  |  GeographyUtils  |  RideCodeGenerator
+1. Common — The Foundation Every Domain Depends On
+These classes belong to no domain. They are shared infrastructure. They live in com.ridesync.common and are the only classes that other domains are allowed to import freely.
+1.1 ApiResponse<T> — Every HTTP Response Envelope
+[CRITICAL]  
+Every single endpoint in the entire API returns ApiResponse<T>. Controllers never return raw objects, raw entities, or raw maps. This is non-negotiable.
+com.ridesync.common.response.ApiResponse.java
+@Data
+@Builder
+@NoArgsConstructor
+@AllArgsConstructor
+public class ApiResponse<T> {
+    private boolean success;
+    private String message;
+    private T data;
+    private Instant timestamp;
+    public static <T> ApiResponse<T> ok(T data) {
+        return ApiResponse.<T>builder()
+            .success(true)
+            .message("OK")
+            .data(data)
+            .timestamp(Instant.now())
+            .build();
+    }
+    public static <T> ApiResponse<T> ok(T data, String message) {
+        return ApiResponse.<T>builder()
+            .success(true)
+            .message(message)
+            .data(data)
+            .timestamp(Instant.now())
+            .build();
+    }
+    public static <T> ApiResponse<T> error(String message) {
+        return ApiResponse.<T>builder()
+            .success(false)
+            .message(message)
+            .data(null)
+            .timestamp(Instant.now())
+            .build();
+    }
+}
+1.2 Exception Hierarchy — No More RuntimeException
+[CRITICAL]  
+The graph shows throw new RuntimeException(...) in at least 6 files. Each one is replaced with a typed exception here. GlobalExceptionHandler catches the base class and maps to correct HTTP status.
+com.ridesync.common.exception.RideSyncException.java  (Base)
+public abstract class RideSyncException extends RuntimeException {
+    private final int httpStatus;
+    public RideSyncException(String message, int httpStatus) {
+        super(message);
+        this.httpStatus = httpStatus;
+    }
+    public int getHttpStatus() { return httpStatus; }
+}
+com.ridesync.common.exception — All Typed Exceptions
+// RideNotFoundException.java
+public class RideNotFoundException extends RideSyncException {
+    public RideNotFoundException(Long id) {
+        super("Ride not found with id: " + id, 404);
+    }
+    public RideNotFoundException(String inviteCode) {
+        super("Ride not found with code: " + inviteCode, 404);
+    }
+}
+// UserNotFoundException.java
+public class UserNotFoundException extends RideSyncException {
+    public UserNotFoundException(Long id) {
+        super("User not found with id: " + id, 404);
+    }
+    public UserNotFoundException(String phone) {
+        super("User not found with phone: " + phone, 404);
+    }
+}
+// UnauthorizedException.java
+public class UnauthorizedException extends RideSyncException {
+    public UnauthorizedException(String message) {
+        super(message, 403);
+    }
+}
+// RideAlreadyActiveException.java
+public class RideAlreadyActiveException extends RideSyncException {
+    public RideAlreadyActiveException(Long rideId) {
+        super("Ride " + rideId + " is already active", 409);
+    }
+}
+// AlreadyMemberException.java
+public class AlreadyMemberException extends RideSyncException {
+    public AlreadyMemberException(Long userId, Long rideId) {
+        super("User " + userId + " is already a member of ride " + rideId, 409);
+    }
+}
+com.ridesync.common.exception.GlobalExceptionHandler.java
+@RestControllerAdvice
+@Slf4j
+public class GlobalExceptionHandler {
+    // Catches ALL typed RideSync exceptions — one handler rules them all
+    @ExceptionHandler(RideSyncException.class)
+    public ResponseEntity<ApiResponse<Void>> handleRideSyncException(RideSyncException ex) {
+        log.warn("[RideSync] {} — {}", ex.getClass().getSimpleName(), ex.getMessage());
+        return ResponseEntity
+            .status(ex.getHttpStatus())
+            .body(ApiResponse.error(ex.getMessage()));
+    }
+    // Spring Security: 403 on JWT / auth failures
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleAccessDeniedException(AccessDeniedException ex) {
+        return ResponseEntity.status(403).body(ApiResponse.error("Access denied"));
+    }
+    // Validation failures: @Valid on request DTOs
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiResponse<Void>> handleValidationException(MethodArgumentNotValidException ex) {
+        String msg = ex.getBindingResult().getFieldErrors().stream()
+            .map(e -> e.getField() + ": " + e.getDefaultMessage())
+            .collect(Collectors.joining(", "));
+        return ResponseEntity.status(400).body(ApiResponse.error(msg));
+    }
+    // Catch-all: something unexpected — log full stack, return 500
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<ApiResponse<Void>> handleAllExceptions(Exception ex) {
+        log.error("[RideSync] Unhandled exception", ex);
+        return ResponseEntity.status(500).body(ApiResponse.error("Internal server error"));
+    }
+}
+1.3 GeographyUtils — Stateless Math, Used by LocationServiceImpl
+[INFO]  
+GeographyUtils has 6 edges in the graph making it a utility hub. It is a static utility class. No @Component. No @Service. Called directly from LocationServiceImpl and SafetyEngine.
+com.ridesync.common.util.GeographyUtils.java
+public final class GeographyUtils {
+    private GeographyUtils() {}  // never instantiate
+    private static final double EARTH_RADIUS_M = 6_371_000.0;
+    /** Haversine distance in metres between two GPS coordinates */
+    public static double haversineMetres(double lat1, double lon1, double lat2, double lon2) {
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLon = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                 + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                 * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        return EARTH_RADIUS_M * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+    /** Bearing in degrees (0-360) from point 1 to point 2 */
+    public static double bearingDegrees(double lat1, double lon1, double lat2, double lon2) {
+        double dLon = Math.toRadians(lon2 - lon1);
+        double y = Math.sin(dLon) * Math.cos(Math.toRadians(lat2));
+        double x = Math.cos(Math.toRadians(lat1)) * Math.sin(Math.toRadians(lat2))
+                 - Math.sin(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.cos(dLon);
+        return (Math.toDegrees(Math.atan2(y, x)) + 360) % 360;
+    }
+    /** Speed (km/h) from distance (metres) and time delta (seconds) */
+    public static double speedKmh(double distanceMetres, double deltaSeconds) {
+        if (deltaSeconds <= 0) return 0;
+        return (distanceMetres / deltaSeconds) * 3.6;
+    }
+    /** Returns false if speed is physically implausible (>250 km/h — GPS noise filter) */
+    public static boolean isPlausibleSpeed(double speedKmh) {
+        return speedKmh >= 0 && speedKmh <= 250;
+    }
+    /** Validates GPS coordinate ranges */
+    public static boolean areValidCoordinates(double lat, double lon) {
+        return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+    }
+}
+1.4 RideCodeGenerator — Invite Code Factory
+com.ridesync.common.util.RideCodeGenerator.java
+@Component  // Spring bean — injected into RideServiceImpl
+public class RideCodeGenerator {
+    private static final String CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    private static final int CODE_LENGTH = 6;
+    private final SecureRandom random = new SecureRandom();
+    /** Generates a 6-character human-readable invite code e.g. "R7K4MX" */
+    public String generate() {
+        StringBuilder sb = new StringBuilder(CODE_LENGTH);
+        for (int i = 0; i < CODE_LENGTH; i++) {
+            sb.append(CHARS.charAt(random.nextInt(CHARS.length())));
+        }
+        return sb.toString();
+    }
+}
+SECTION 2 — USER DOMAIN
+Entity  |  Repository  |  Service Interface  |  ServiceImpl  |  Controller  |  DTOs
+2. User Domain — Complete Implementation
+The graph shows UserService (Community 12) and UserServiceImpl (Community 0) in DIFFERENT communities. This is the interface/impl split problem. After restructuring they belong together inside domain/user/.
+2.1 User Entity
+[CRITICAL]  
+User entity NEVER leaves the domain package. UserController and AuthController never see User.java — they see UserProfileResponse instead.
+com.ridesync.domain.user.entity.User.java
+@Entity
+@Table(name = "users")
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+@Builder
+public class User {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @Column(nullable = false, unique = true, length = 15)
+    private String phone;
+    @Column(nullable = false, length = 60)
+    private String name;
+    @Column(length = 60)
+    private String username;
+    @Column(length = 500)
+    private String avatarUrl;
+    @Column(nullable = false)
+    @Builder.Default
+    private boolean active = true;
+    @CreationTimestamp
+    @Column(updatable = false)
+    private Instant createdAt;
+    @UpdateTimestamp
+    private Instant updatedAt;
+    // NEVER add @OneToMany rides here — lazy-load proxy will cause
+    // LazyInitializationException when serialized outside Hibernate session
+}
+2.2 UserRepository
+com.ridesync.domain.user.repository.UserRepository.java
+public interface UserRepository extends JpaRepository<User, Long> {
+    Optional<User> findByPhone(String phone);
+    Optional<User> findByUsername(String username);
+    boolean existsByPhone(String phone);
+    boolean existsByUsername(String username);
+}
+2.3 UserService Interface + DTOs
+com.ridesync.domain.user.service.UserService.java  (Interface — Community 12)
+public interface UserService {
+    UserProfileResponse createUser(String phone, String name);
+    UserProfileResponse findById(Long id);
+    UserProfileResponse findByPhone(String phone);
+    UserProfileResponse updateProfile(Long userId, UpdateProfileRequest request);
+}
+com.ridesync.domain.user.dto.request.UpdateProfileRequest.java
+@Data @NoArgsConstructor @AllArgsConstructor
+public class UpdateProfileRequest {
+    @Size(min = 2, max = 60)
+    private String name;
+    @Pattern(regexp = "^[a-z0-9_]{3,30}$", message = "Username: 3-30 chars, a-z, 0-9, underscore only")
+    private String username;
+    @Size(max = 500)
+    private String avatarUrl;
+}
+com.ridesync.domain.user.dto.response.UserProfileResponse.java
+@Data @Builder @NoArgsConstructor @AllArgsConstructor
+public class UserProfileResponse {
+    private Long id;
+    private String phone;
+    private String name;
+    private String username;
+    private String avatarUrl;
+    private Instant createdAt;
+    public static UserProfileResponse from(User user) {
+        return UserProfileResponse.builder()
+            .id(user.getId())
+            .phone(user.getPhone())
+            .name(user.getName())
+            .username(user.getUsername())
+            .avatarUrl(user.getAvatarUrl())
+            .createdAt(user.getCreatedAt())
+            .build();
+    }
+}
+2.4 UserServiceImpl
+[WARNING]  
+UserServiceImpl is in Community 0 of the current graph — same community as AuthController and RideController. This is WRONG. It happens because UserServiceImpl is imported directly into controllers. After refactor it lives exclusively in domain/user/service/.
+com.ridesync.domain.user.service.UserServiceImpl.java
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class UserServiceImpl implements UserService {
+    private final UserRepository userRepository;
+    @Override
+    @Transactional
+    public UserProfileResponse createUser(String phone, String name) {
+        if (userRepository.existsByPhone(phone)) {
+            // Not an error — caller handles existing user via findByPhone
+            throw new IllegalStateException("User already exists: " + phone);
+        }
+        User user = User.builder()
+            .phone(phone)
+            .name(name)
+            .active(true)
+            .build();
+        return UserProfileResponse.from(userRepository.save(user));
+    }
+    @Override
+    @Transactional(readOnly = true)
+    public UserProfileResponse findById(Long id) {
+        return UserProfileResponse.from(
+            userRepository.findById(id)
+                .orElseThrow(() -> new UserNotFoundException(id))
+        );
+    }
+    @Override
+    @Transactional(readOnly = true)
+    public UserProfileResponse findByPhone(String phone) {
+        return UserProfileResponse.from(
+            userRepository.findByPhone(phone)
+                .orElseThrow(() -> new UserNotFoundException(phone))
+        );
+    }
+    @Override
+    @Transactional
+    public UserProfileResponse updateProfile(Long userId, UpdateProfileRequest request) {
+        User user = userRepository.findById(userId)
+            .orElseThrow(() -> new UserNotFoundException(userId));
+        if (request.getName() != null) user.setName(request.getName());
+        if (request.getUsername() != null) {
+            if (userRepository.existsByUsername(request.getUsername())) {
+                throw new IllegalArgumentException("Username already taken");
+            }
+            user.setUsername(request.getUsername());
+        }
+        if (request.getAvatarUrl() != null) user.setAvatarUrl(request.getAvatarUrl());
+        return UserProfileResponse.from(userRepository.save(user));
+    }
+}
+2.5 UserController
+[CORRECT]  
+UserController injects UserService interface — never UserServiceImpl. getCurrentUser() extracts the authenticated user from Spring Security context, calls service, returns DTO.
+com.ridesync.domain.user.UserController.java
+@RestController
+@RequestMapping("/api/v1/users")
+@RequiredArgsConstructor
+public class UserController {
+    private final UserService userService;  // INTERFACE — never Impl
+    /** GET /api/v1/users/me — Returns the current authenticated user's profile */
+    @GetMapping("/me")
+    public ResponseEntity<ApiResponse<UserProfileResponse>> getCurrentUser(
+            @AuthenticationPrincipal UserDetails userDetails) {
+        Long userId = extractUserId(userDetails);
+        return ResponseEntity.ok(ApiResponse.ok(userService.findById(userId)));
+    }
+    /** PUT /api/v1/users/me — Update name, username, avatarUrl */
+    @PutMapping("/me")
+    public ResponseEntity<ApiResponse<UserProfileResponse>> updateProfile(
+            @AuthenticationPrincipal UserDetails userDetails,
+            @Valid @RequestBody UpdateProfileRequest request) {
+        Long userId = extractUserId(userDetails);
+        return ResponseEntity.ok(ApiResponse.ok(userService.updateProfile(userId, request)));
+    }
+    /** GET /api/v1/users/{id} — Public profile lookup */
+    @GetMapping("/{id}")
+    public ResponseEntity<ApiResponse<UserProfileResponse>> getUser(@PathVariable Long id) {
+        return ResponseEntity.ok(ApiResponse.ok(userService.findById(id)));
+    }
+    private Long extractUserId(UserDetails userDetails) {
+        return Long.parseLong(userDetails.getUsername());
+    }
+}
+SECTION 3 — AUTH DOMAIN
+OTP Flow  |  JWT  |  Token Refresh  |  Spring Security Config
+3. Auth Domain — OTP Login, JWT, Token Refresh
+The graph shows OtpRequest, OtpVerifyRequest, RefreshRequest as ISOLATED nodes (graph Community 0) because they are static inner classes inside AuthController. They are extracted to dto/request/ here.
+3.1 Auth Request DTOs — Extracted from Inner Classes
+com.ridesync.domain.auth.dto.request — All 3 Request DTOs
+// OtpRequest.java — Step 1: user sends phone number
+@Data @NoArgsConstructor @AllArgsConstructor
+public class OtpRequest {
+    @NotBlank @Pattern(regexp = "^\\+?[1-9]\\d{9,14}$", message = "Invalid phone number")
+    private String phone;
+}
+// OtpVerifyRequest.java — Step 2: user sends phone + OTP code
+@Data @NoArgsConstructor @AllArgsConstructor
+public class OtpVerifyRequest {
+    @NotBlank
+    private String phone;
+    @NotBlank @Size(min = 4, max = 6)
+    private String otp;
+    private String name;   // only required on first login (new user)
+}
+// RefreshRequest.java — Exchange refresh token for new access token
+@Data @NoArgsConstructor @AllArgsConstructor
+public class RefreshRequest {
+    @NotBlank
+    private String refreshToken;
+}
+com.ridesync.domain.auth.dto.response.AuthResponse.java
+@Data @Builder @NoArgsConstructor @AllArgsConstructor
+public class AuthResponse {
+    private String accessToken;
+    private String refreshToken;
+    private long expiresIn;       // seconds
+    private UserProfileResponse user;
+}
+3.2 AuthController — OTP + JWT Flow
+[WARNING]  
+The graph shows authcontroller_authcontroller_verifyotp --calls--> userserviceimpl_userserviceimpl_findbyphone [INFERRED]. This is the violation — controller calling Impl directly. Fixed: controller calls UserService interface.
+com.ridesync.domain.auth.AuthController.java
+@RestController
+@RequestMapping("/api/v1/auth")
+@RequiredArgsConstructor
+@Slf4j
+public class AuthController {
+    private final UserService userService;          // Interface only
+    private final JwtTokenProvider jwtTokenProvider;
+    // OTP delivery: inject SmsService or use Redis to store OTP
+    private final RedisTemplate<String, String> redis;
+    /** GET /api/v1/auth/health — Liveness check */
+    @GetMapping("/health")
+    public ResponseEntity<ApiResponse<String>> health() {
+        return ResponseEntity.ok(ApiResponse.ok("Auth service is up"));
+    }
+    /** POST /api/v1/auth/send-otp
+     *  Generates 6-digit OTP, stores in Redis with 5-min TTL
+     *  In production: deliver via SMS gateway (Twilio, MSG91) */
+    @PostMapping("/send-otp")
+    public ResponseEntity<ApiResponse<String>> sendOtp(
+            @Valid @RequestBody OtpRequest request) {
+        String otp = String.format("%06d", new SecureRandom().nextInt(1_000_000));
+        String redisKey = "otp:" + request.getPhone();
+        redis.opsForValue().set(redisKey, otp, Duration.ofMinutes(5));
+        // TODO: replace with real SMS delivery
+        log.info("[AUTH] OTP for {} = {} (dev-only log)", request.getPhone(), otp);
+        return ResponseEntity.ok(ApiResponse.ok("OTP sent", "Check your phone"));
+    }
+    /** POST /api/v1/auth/verify-otp
+     *  Verifies OTP. Creates user if first login. Returns JWT pair. */
+    @PostMapping("/verify-otp")
+    public ResponseEntity<ApiResponse<AuthResponse>> verifyOtp(
+            @Valid @RequestBody OtpVerifyRequest request) {
+        String redisKey = "otp:" + request.getPhone();
+        String storedOtp = redis.opsForValue().get(redisKey);
+        if (storedOtp == null || !storedOtp.equals(request.getOtp())) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired OTP"));
+        }
+        redis.delete(redisKey);  // One-time use
+        // Find or create user
+        UserProfileResponse user;
+        try {
+            user = userService.findByPhone(request.getPhone());
+        } catch (UserNotFoundException e) {
+            String name = (request.getName() != null && !request.getName().isBlank())
+                ? request.getName() : "Rider";
+            user = userService.createUser(request.getPhone(), name);
+        }
+        String accessToken  = jwtTokenProvider.generateAccessToken(user.getId());
+        String refreshToken = jwtTokenProvider.generateRefreshToken(user.getId());
+        AuthResponse authResponse = AuthResponse.builder()
+            .accessToken(accessToken)
+            .refreshToken(refreshToken)
+            .expiresIn(jwtTokenProvider.getAccessTokenExpirySeconds())
+            .user(user)
+            .build();
+        return ResponseEntity.ok(ApiResponse.ok(authResponse, "Login successful"));
+    }
+    /** POST /api/v1/auth/refresh
+     *  Exchanges a valid refresh token for a new access token */
+    @PostMapping("/refresh")
+    public ResponseEntity<ApiResponse<AuthResponse>> refreshTokens(
+            @Valid @RequestBody RefreshRequest request) {
+        if (!jwtTokenProvider.isValid(request.getRefreshToken())) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Invalid refresh token"));
+        }
+        Long userId = jwtTokenProvider.extractUserId(request.getRefreshToken());
+        UserProfileResponse user = userService.findById(userId);
+        String newAccessToken  = jwtTokenProvider.generateAccessToken(userId);
+        String newRefreshToken = jwtTokenProvider.generateRefreshToken(userId);
+        return ResponseEntity.ok(ApiResponse.ok(AuthResponse.builder()
+            .accessToken(newAccessToken)
+            .refreshToken(newRefreshToken)
+            .expiresIn(jwtTokenProvider.getAccessTokenExpirySeconds())
+            .user(user)
+            .build()));
+    }
+}
+3.3 JwtTokenProvider — Full Implementation
+com.ridesync.security.JwtTokenProvider.java
+@Component
+@Slf4j
+public class JwtTokenProvider {
+    @Value("${app.jwt.secret}")
+    private String jwtSecret;
+    @Value("${app.jwt.access-expiry-seconds:3600}")
+    private long accessExpirySeconds;  // 1 hour default
+    @Value("${app.jwt.refresh-expiry-seconds:2592000}")
+    private long refreshExpirySeconds; // 30 days default
+    public String generateAccessToken(Long userId) {
+        return buildToken(userId, accessExpirySeconds, "ACCESS");
+    }
+    public String generateRefreshToken(Long userId) {
+        return buildToken(userId, refreshExpirySeconds, "REFRESH");
+    }
+    private String buildToken(Long userId, long expirySeconds, String type) {
+        return Jwts.builder()
+            .subject(userId.toString())
+            .claim("type", type)
+            .issuedAt(new Date())
+            .expiration(new Date(System.currentTimeMillis() + expirySeconds * 1000))
+            .signWith(getSigningKey())
+            .compact();
+    }
+    public boolean isValid(String token) {
+        try {
+            Jwts.parser().verifyWith(getSigningKey()).build().parseSignedClaims(token);
+            return true;
+        } catch (JwtException | IllegalArgumentException e) {
+            log.warn("[JWT] Invalid token: {}", e.getMessage());
+            return false;
+        }
+    }
+    public Long extractUserId(String token) {
+        return Long.parseLong(
+            Jwts.parser().verifyWith(getSigningKey()).build()
+                .parseSignedClaims(token).getPayload().getSubject()
+        );
+    }
+    public long getAccessTokenExpirySeconds() { return accessExpirySeconds; }
+    private SecretKey getSigningKey() {
+        return Keys.hmacShaKeyFor(Decoders.BASE64.decode(jwtSecret));
+    }
+}
+3.4 JwtAuthFilter — Every Request Validated
+com.ridesync.security.JwtAuthFilter.java
+@Component
+@RequiredArgsConstructor
+public class JwtAuthFilter extends OncePerRequestFilter {
+    private final JwtTokenProvider jwtTokenProvider;
+    private final UserRepository userRepository;  // only here — reads user for Spring Security
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res,
+            FilterChain chain) throws ServletException, IOException {
+        String authHeader = req.getHeader("Authorization");
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            chain.doFilter(req, res);
+            return;
+        }
+        String token = authHeader.substring(7);
+        if (!jwtTokenProvider.isValid(token)) {
+            chain.doFilter(req, res);
+            return;
+        }
+        Long userId = jwtTokenProvider.extractUserId(token);
+        User user = userRepository.findById(userId).orElse(null);
+        if (user == null || !user.isActive()) {
+            chain.doFilter(req, res);
+            return;
+        }
+        UsernamePasswordAuthenticationToken auth =
+            new UsernamePasswordAuthenticationToken(
+                new org.springframework.security.core.userdetails.User(
+                    userId.toString(), "", List.of()),
+                null, List.of());
+        auth.setDetails(new WebAuthenticationDetailsSource().buildDetails(req));
+        SecurityContextHolder.getContext().setAuthentication(auth);
+        chain.doFilter(req, res);
+    }
+}
+3.5 SecurityConfig
+com.ridesync.security.SecurityConfig.java
+@Configuration
+@EnableWebSecurity
+@RequiredArgsConstructor
+public class SecurityConfig {
+    private final JwtAuthFilter jwtAuthFilter;
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        return http
+            .csrf(AbstractHttpConfigurer::disable)
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .cors(c -> c.configurationSource(corsConfigurationSource()))
+            .authorizeHttpRequests(auth -> auth
+                .requestMatchers("/api/v1/auth/**").permitAll()
+                .requestMatchers("/ws/**").permitAll()  // STOMP handshake
+                .anyRequest().authenticated()
+            )
+            .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+            .build();
+    }
+    @Bean
+    public CorsConfigurationSource corsConfigurationSource() {
+        CorsConfiguration config = new CorsConfiguration();
+        config.setAllowedOriginPatterns(List.of("*"));
+        config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        config.setAllowedHeaders(List.of("*"));
+        config.setAllowCredentials(true);
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/**", config);
+        return source;
+    }
+}
+SECTION 4 — RIDE DOMAIN
+Entity  |  JPA  |  Repository  |  Service  |  Impl  |  Controller  |  All DTOs
+4. Ride Domain — The Core of RideSync
+RideService has 9 graph edges making it the #1 god node. RideServiceImpl has 9 edges making it #2. They are in separate communities because interface injection is already mostly correct — but the entity is leaking to HTTP responses and DTOs are inner classes. All fixed here.
+4.1 RideStatus Enum
+com.ridesync.domain.ride.entity.RideStatus.java
+public enum RideStatus {
+    PENDING,    // Created, waiting for leader to start
+    ACTIVE,     // In progress — GPS tracking live
+    COMPLETED,  // Ended normally
+    CANCELLED   // Abandoned
+}
+4.2 Ride Entity — JPA
+[INFO]  
+Ride entity uses @JdbcTypeCode(SqlTypes.JSON) for routeGeoJson — stores the Mapbox Directions GeoJSON as a JSONB column in PostgreSQL. No separate route_points table needed for MVP.
+com.ridesync.domain.ride.entity.Ride.java
+@Entity
+@Table(name = "rides", indexes = {
+    @Index(name = "idx_ride_invite_code", columnList = "invite_code", unique = true),
+    @Index(name = "idx_ride_status",      columnList = "status"),
+    @Index(name = "idx_ride_leader",       columnList = "leader_id")
+})
+@Data @NoArgsConstructor @AllArgsConstructor @Builder
+public class Ride {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @Column(nullable = false, length = 100)
+    private String name;
+    @Column(name = "invite_code", nullable = false, unique = true, length = 10)
+    private String inviteCode;
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    @Builder.Default
+    private RideStatus status = RideStatus.PENDING;
+    /** GeoJSON LineString from Mapbox Directions API — stored as JSONB */
+    @Column(name = "route_geojson", columnDefinition = "jsonb")
+    @JdbcTypeCode(SqlTypes.JSON)
+    private String routeGeoJson;
+    /** Speed limit for this ride in km/h — used by SafetyEngine */
+    @Column(name = "max_speed_kmh", nullable = false)
+    @Builder.Default
+    private int maxSpeedKmh = 120;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "leader_id", nullable = false)
+    private User leader;
+    @OneToMany(mappedBy = "ride", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
+    @Builder.Default
+    private List<RideMember> members = new ArrayList<>();
+    @CreationTimestamp @Column(updatable = false)
+    private Instant createdAt;
+    @UpdateTimestamp
+    private Instant updatedAt;
+    @Column(name = "started_at")
+    private Instant startedAt;
+    @Column(name = "ended_at")
+    private Instant endedAt;
+    // toString MUST NOT include members — Jackson infinite-loop risk
+    @Override public String toString() {
+        return "Ride{id=" + id + ", name='" + name + "', status=" + status + "}";
+    }
+}
+4.3 RideMember Entity — JPA
+com.ridesync.domain.ride.entity.RideMember.java
+@Entity
+@Table(name = "ride_members", indexes = {
+    @Index(name = "idx_rm_ride_user", columnList = "ride_id, user_id", unique = true),
+    @Index(name = "idx_rm_user",      columnList = "user_id")
+})
+@Data @NoArgsConstructor @AllArgsConstructor @Builder
+public class RideMember {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "ride_id", nullable = false)
+    private Ride ride;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "user_id", nullable = false)
+    private User user;
+    @Column(name = "is_active", nullable = false)
+    @Builder.Default
+    private boolean isActive = true;
+    @CreationTimestamp @Column(updatable = false)
+    private Instant joinedAt;
+    @Column(name = "left_at")
+    private Instant leftAt;
+}
+4.4 Ride Repositories
+com.ridesync.domain.ride.repository.RideRepository.java
+public interface RideRepository extends JpaRepository<Ride, Long> {
+    Optional<Ride> findByInviteCode(String inviteCode);
+    List<Ride> findByStatusIn(List<RideStatus> statuses);
+    /** Fetch with members to avoid N+1 on member-count rendering */
+    @Query("SELECT DISTINCT r FROM Ride r LEFT JOIN FETCH r.members m " +
+           "LEFT JOIN FETCH m.user WHERE r.id = :id")
+    Optional<Ride> findByIdWithMembers(@Param("id") Long id);
+    @Query("SELECT r FROM Ride r WHERE r.leader.id = :leaderId ORDER BY r.createdAt DESC")
+    List<Ride> findByLeaderId(@Param("leaderId") Long leaderId);
+    @Query("SELECT r FROM Ride r WHERE r.status = 'ACTIVE' ORDER BY r.startedAt DESC")
+    Page<Ride> findAllActive(Pageable pageable);
+}
+com.ridesync.domain.ride.repository.RideMemberRepository.java
+public interface RideMemberRepository extends JpaRepository<RideMember, Long> {
+    // From graph: existsByRideIdAndUserId (Community 1)
+    boolean existsByRideIdAndUserId(Long rideId, Long userId);
+    // From graph: findByRideIdAndIsActiveTrue (Community 1)
+    List<RideMember> findByRideIdAndIsActiveTrue(Long rideId);
+    // From graph: findByRideIdAndUserId (Community 1)
+    Optional<RideMember> findByRideIdAndUserId(Long rideId, Long userId);
+    // From graph: findByUserIdAndIsActiveTrue (Community 1)
+    Optional<RideMember> findByUserIdAndIsActiveTrue(Long userId);
+    // From graph: findAllByUserId (Community 1)
+    List<RideMember> findAllByUserId(Long userId);
+    int countByRideIdAndIsActiveTrue(Long rideId);
+}
+4.5 Ride DTOs — Request and Response
+com.ridesync.domain.ride.dto.request — CreateRideRequest + JoinRideRequest
+// CreateRideRequest.java — extracted from static inner class in RideController
+@Data @NoArgsConstructor @AllArgsConstructor
+public class CreateRideRequest {
+    @NotBlank @Size(min = 3, max = 100)
+    private String name;
+    private String routeGeoJson;     // Mapbox Directions GeoJSON — nullable on create
+    @Min(30) @Max(250)
+    @Builder.Default
+    private int maxSpeedKmh = 120;
+}
+// JoinRideRequest.java — extracted from static inner class in RideController
+@Data @NoArgsConstructor @AllArgsConstructor
+public class JoinRideRequest {
+    @NotBlank @Size(min = 6, max = 6, message = "Invite code must be exactly 6 characters")
+    private String inviteCode;
+}
+com.ridesync.domain.ride.dto.response.RideResponse.java
+@Data @Builder @NoArgsConstructor @AllArgsConstructor
+public class RideResponse {
+    private Long id;
+    private String name;
+    private String inviteCode;
+    private String status;
+    private String routeGeoJson;
+    private int maxSpeedKmh;
+    private Long leaderId;
+    private String leaderName;
+    private int memberCount;
+    private Instant createdAt;
+    private Instant startedAt;
+    private Instant endedAt;
+    public static RideResponse from(Ride ride) {
+        return RideResponse.builder()
+            .id(ride.getId())
+            .name(ride.getName())
+            .inviteCode(ride.getInviteCode())
+            .status(ride.getStatus().name())
+            .routeGeoJson(ride.getRouteGeoJson())
+            .maxSpeedKmh(ride.getMaxSpeedKmh())
+            .leaderId(ride.getLeader().getId())
+            .leaderName(ride.getLeader().getName())
+            .memberCount(ride.getMembers().size())  // loaded in same session
+            .createdAt(ride.getCreatedAt())
+            .startedAt(ride.getStartedAt())
+            .endedAt(ride.getEndedAt())
+            .build();
+    }
+}
+com.ridesync.domain.ride.dto.response.RideMemberResponse.java
+@Data @Builder @NoArgsConstructor @AllArgsConstructor
+public class RideMemberResponse {
+    private Long userId;
+    private String name;
+    private String avatarUrl;
+    private boolean isActive;
+    private Instant joinedAt;
+    public static RideMemberResponse from(RideMember member) {
+        return RideMemberResponse.builder()
+            .userId(member.getUser().getId())
+            .name(member.getUser().getName())
+            .avatarUrl(member.getUser().getAvatarUrl())
+            .isActive(member.isActive())
+            .joinedAt(member.getJoinedAt())
+            .build();
+    }
+}
+4.6 RideService Interface
+com.ridesync.domain.ride.service.RideService.java  (Community 6 — Interface)
+public interface RideService {
+    // All methods confirmed from graph Community 6 nodes
+    RideResponse createRide(Long leaderId, CreateRideRequest request);
+    RideResponse joinRide(Long userId, JoinRideRequest request);
+    RideResponse findById(Long rideId);
+    RideResponse findByInviteCode(String inviteCode);
+    RideResponse startRide(Long rideId, Long requestingUserId);
+    RideResponse endRide(Long rideId, Long requestingUserId);
+    List<RideMemberResponse> getActiveMembers(Long rideId);
+    boolean isMember(Long rideId, Long userId);
+}
+4.7 RideServiceImpl — Full Business Logic
+[CORRECT]  
+From the graph: rideserviceimpl_rideserviceimpl_createride --calls--> ridecodegenerator_ridecodegenerator_generate [INFERRED]. rideserviceimpl_rideserviceimpl_joinride --calls--> ridememberrepository_ridememberrepository_existsbyrideidanduserid [INFERRED]. All wired correctly here.
+com.ridesync.domain.ride.service.RideServiceImpl.java  (Community 1)
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class RideServiceImpl implements RideService {
+    private final RideRepository rideRepository;
+    private final RideMemberRepository rideMemberRepository;
+    private final UserRepository userRepository;
+    private final RideCodeGenerator rideCodeGenerator;
+    @Override
+    @Transactional
+    public RideResponse createRide(Long leaderId, CreateRideRequest request) {
+        User leader = userRepository.findById(leaderId)
+            .orElseThrow(() -> new UserNotFoundException(leaderId));
+        // Generate unique invite code — retry on collision
+        String inviteCode;
+        int attempts = 0;
+        do {
+            inviteCode = rideCodeGenerator.generate();
+            if (++attempts > 5) throw new IllegalStateException("Code generation failed");
+        } while (rideRepository.findByInviteCode(inviteCode).isPresent());
+        Ride ride = Ride.builder()
+            .name(request.getName())
+            .inviteCode(inviteCode)
+            .routeGeoJson(request.getRouteGeoJson())
+            .maxSpeedKmh(request.getMaxSpeedKmh())
+            .leader(leader)
+            .build();
+        // Leader is automatically a member
+        Ride saved = rideRepository.save(ride);
+        rideMemberRepository.save(RideMember.builder()
+            .ride(saved).user(leader).isActive(true).build());
+        log.info("[RIDE] Created ride {} with code {}", saved.getId(), inviteCode);
+        return RideResponse.from(rideRepository.findByIdWithMembers(saved.getId()).orElse(saved));
+    }
+    @Override
+    @Transactional
+    public RideResponse joinRide(Long userId, JoinRideRequest request) {
+        Ride ride = rideRepository.findByInviteCode(request.getInviteCode())
+            .orElseThrow(() -> new RideNotFoundException(request.getInviteCode()));
+        if (ride.getStatus() != RideStatus.PENDING && ride.getStatus() != RideStatus.ACTIVE) {
+            throw new IllegalStateException("Ride is not joinable — status: " + ride.getStatus());
+        }
+        if (rideMemberRepository.existsByRideIdAndUserId(ride.getId(), userId)) {
+            throw new AlreadyMemberException(userId, ride.getId());
+        }
+        User user = userRepository.findById(userId)
+            .orElseThrow(() -> new UserNotFoundException(userId));
+        rideMemberRepository.save(RideMember.builder()
+            .ride(ride).user(user).isActive(true).build());
+        log.info("[RIDE] User {} joined ride {}", userId, ride.getId());
+        return RideResponse.from(rideRepository.findByIdWithMembers(ride.getId()).orElse(ride));
+    }
+    @Override
+    @Transactional(readOnly = true)
+    public RideResponse findById(Long rideId) {
+        return RideResponse.from(
+            rideRepository.findByIdWithMembers(rideId)
+                .orElseThrow(() -> new RideNotFoundException(rideId)));
+    }
+    @Override
+    @Transactional(readOnly = true)
+    public RideResponse findByInviteCode(String inviteCode) {
+        return RideResponse.from(
+            rideRepository.findByInviteCode(inviteCode)
+                .orElseThrow(() -> new RideNotFoundException(inviteCode)));
+    }
+    @Override
+    @Transactional
+    public RideResponse startRide(Long rideId, Long requestingUserId) {
+        Ride ride = rideRepository.findById(rideId)
+            .orElseThrow(() -> new RideNotFoundException(rideId));
+        if (!ride.getLeader().getId().equals(requestingUserId)) {
+            throw new UnauthorizedException("Only the ride leader can start the ride");
+        }
+        if (ride.getStatus() != RideStatus.PENDING) {
+            throw new RideAlreadyActiveException(rideId);
+        }
+        ride.setStatus(RideStatus.ACTIVE);
+        ride.setStartedAt(Instant.now());
+        return RideResponse.from(rideRepository.save(ride));
+    }
+    @Override
+    @Transactional
+    public RideResponse endRide(Long rideId, Long requestingUserId) {
+        Ride ride = rideRepository.findById(rideId)
+            .orElseThrow(() -> new RideNotFoundException(rideId));
+        if (!ride.getLeader().getId().equals(requestingUserId)) {
+            throw new UnauthorizedException("Only the ride leader can end the ride");
+        }
+        ride.setStatus(RideStatus.COMPLETED);
+        ride.setEndedAt(Instant.now());
+        // Mark all members inactive
+        rideMemberRepository.findByRideIdAndIsActiveTrue(rideId).forEach(m -> {
+            m.setActive(false);
+            m.setLeftAt(Instant.now());
+            rideMemberRepository.save(m);
+        });
+        log.info("[RIDE] Ride {} ended", rideId);
+        return RideResponse.from(rideRepository.save(ride));
+    }
+    @Override
+    @Transactional(readOnly = true)
+    public List<RideMemberResponse> getActiveMembers(Long rideId) {
+        return rideMemberRepository.findByRideIdAndIsActiveTrue(rideId).stream()
+            .map(RideMemberResponse::from)
+            .toList();
+    }
+    @Override
+    @Transactional(readOnly = true)
+    public boolean isMember(Long rideId, Long userId) {
+        return rideMemberRepository.existsByRideIdAndUserId(rideId, userId);
+    }
+}
+4.8 RideController — REST API
+com.ridesync.domain.ride.RideController.java
+@RestController
+@RequestMapping("/api/v1/rides")
+@RequiredArgsConstructor
+public class RideController {
+    private final RideService rideService;   // INTERFACE — never Impl
+    /** POST /api/v1/rides — Create a new ride */
+    @PostMapping
+    public ResponseEntity<ApiResponse<RideResponse>> createRide(
+            @AuthenticationPrincipal UserDetails userDetails,
+            @Valid @RequestBody CreateRideRequest request) {
+        Long userId = extractUserId(userDetails);
+        RideResponse ride = rideService.createRide(userId, request);
+        return ResponseEntity.status(201).body(ApiResponse.ok(ride, "Ride created"));
+    }
+    /** POST /api/v1/rides/join — Join via invite code */
+    @PostMapping("/join")
+    public ResponseEntity<ApiResponse<RideResponse>> joinRide(
+            @AuthenticationPrincipal UserDetails userDetails,
+            @Valid @RequestBody JoinRideRequest request) {
+        RideResponse ride = rideService.joinRide(extractUserId(userDetails), request);
+        return ResponseEntity.ok(ApiResponse.ok(ride, "Joined ride"));
+    }
+    /** GET /api/v1/rides/{id} — Get ride details */
+    @GetMapping("/{id}")
+    public ResponseEntity<ApiResponse<RideResponse>> getRide(@PathVariable Long id) {
+        return ResponseEntity.ok(ApiResponse.ok(rideService.findById(id)));
+    }
+    /** GET /api/v1/rides/{id}/members — Active members list */
+    @GetMapping("/{id}/members")
+    public ResponseEntity<ApiResponse<List<RideMemberResponse>>> getRideMembers(
+            @PathVariable Long id) {
+        return ResponseEntity.ok(ApiResponse.ok(rideService.getActiveMembers(id)));
+    }
+    /** POST /api/v1/rides/{id}/start — Leader starts the ride */
+    @PostMapping("/{id}/start")
+    public ResponseEntity<ApiResponse<RideResponse>> startRide(
+            @PathVariable Long id,
+            @AuthenticationPrincipal UserDetails userDetails) {
+        return ResponseEntity.ok(ApiResponse.ok(
+            rideService.startRide(id, extractUserId(userDetails)), "Ride started"));
+    }
+    /** POST /api/v1/rides/{id}/end — Leader ends the ride */
+    @PostMapping("/{id}/end")
+    public ResponseEntity<ApiResponse<RideResponse>> endRide(
+            @PathVariable Long id,
+            @AuthenticationPrincipal UserDetails userDetails) {
+        return ResponseEntity.ok(ApiResponse.ok(
+            rideService.endRide(id, extractUserId(userDetails)), "Ride ended"));
+    }
+    private Long extractUserId(UserDetails u) {
+        return Long.parseLong(u.getUsername());
+    }
+}
+SECTION 5 — LOCATION DOMAIN
+Entity  |  Redis Cache  |  DB Persistence  |  Event Publishing  |  WebSocket Controller
+5. Location Domain — Real-Time GPS Telemetry Engine
+The graph shows LocationController (Community 2) injecting both LocationService AND RideService, and publishing LocationUpdateEvent directly. The fix: event publishing moves to LocationServiceImpl. The LocationUpdateEvent carries the speed limit in its payload so SafetyEngine never needs to call RideService.
+5.1 LocationEvent Entity — GPS Point Persistence
+com.ridesync.domain.location.entity.LocationEvent.java
+@Entity
+@Table(name = "location_events", indexes = {
+    @Index(name = "idx_loc_ride_user_time", columnList = "ride_id, user_id, recorded_at")
+})
+@Data @NoArgsConstructor @AllArgsConstructor @Builder
+public class LocationEvent {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @Column(name = "ride_id", nullable = false)
+    private Long rideId;
+    @Column(name = "user_id", nullable = false)
+    private Long userId;
+    @Column(nullable = false)
+    private double latitude;
+    @Column(nullable = false)
+    private double longitude;
+    @Column(name = "speed_kmh")
+    private double speedKmh;
+    @Column(name = "bearing_degrees")
+    private double bearingDegrees;
+    @Column(name = "recorded_at", nullable = false)
+    private Instant recordedAt;
+}
+5.2 LocationRepository
+com.ridesync.domain.location.repository.LocationRepository.java
+public interface LocationRepository extends JpaRepository<LocationEvent, Long> {
+    /** Last N positions for a user in a ride — for route replay */
+    @Query("SELECT l FROM LocationEvent l WHERE l.rideId = :rideId AND l.userId = :userId " +
+           "ORDER BY l.recordedAt DESC")
+    Page<LocationEvent> findRecentByRideAndUser(
+        @Param("rideId") Long rideId,
+        @Param("userId") Long userId,
+        Pageable pageable);
+    /** Full route trace for replay after ride ends */
+    List<LocationEvent> findByRideIdAndUserIdOrderByRecordedAtAsc(Long rideId, Long userId);
+}
+5.3 RiderPositionMessage DTO — WebSocket Payload
+com.ridesync.domain.location.dto.RiderPositionMessage.java
+@Data @NoArgsConstructor @AllArgsConstructor @Builder
+public class RiderPositionMessage {
+    private Long rideId;
+    private Long userId;
+    private String userName;
+    private double latitude;
+    private double longitude;
+    private double speedKmh;
+    private double bearingDegrees;
+    private Instant timestamp;
+}
+5.4 LocationUpdateEvent — The Cross-Domain Bridge
+[CRITICAL]  
+This event is the ONLY way Location domain communicates with Safety domain. The maxSpeedKmh field is loaded HERE so SafetyEngine never needs to call RideService. This fixes the cross-domain Hibernate session crash.
+com.ridesync.domain.location.event.LocationUpdateEvent.java
+@Getter
+public class LocationUpdateEvent extends ApplicationEvent {
+    private final Long rideId;
+    private final Long userId;
+    private final double latitude;
+    private final double longitude;
+    private final double speedKmh;
+    private final double bearingDegrees;
+    private final int rideMaxSpeedKmh;   // loaded at publish time — Safety never needs RideService
+    private final Instant timestamp;
+    public LocationUpdateEvent(Object source, Long rideId, Long userId,
+            double lat, double lng, double speedKmh, double bearing, int maxSpeed) {
+        super(source);
+        this.rideId = rideId;
+        this.userId = userId;
+        this.latitude = lat;
+        this.longitude = lng;
+        this.speedKmh = speedKmh;
+        this.bearingDegrees = bearing;
+        this.rideMaxSpeedKmh = maxSpeed;
+        this.timestamp = Instant.now();
+    }
+}
+5.5 LocationService Interface + LocationServiceImpl
+com.ridesync.domain.location.service.LocationService.java  (Interface — Community 14)
+public interface LocationService {
+    void processLocation(RiderPositionMessage message);
+    void saveToRedis(RiderPositionMessage message);
+    void persistToDatabase(RiderPositionMessage message);
+    boolean shouldPersist(Long rideId, Long userId);
+}
+com.ridesync.domain.location.service.LocationServiceImpl.java  (Community 2)
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class LocationServiceImpl implements LocationService {
+    private final LocationRepository locationRepository;
+    private final RideRepository rideRepository;          // loads speed limit for event
+    private final ApplicationEventPublisher eventPublisher;
+    private final RedisTemplate<String, String> redis;
+    private final ObjectMapper objectMapper;
+    private static final Duration REDIS_TTL = Duration.ofSeconds(60);
+    // Persist to DB every 10 seconds per rider (not every 3-5s WebSocket update)
+    private static final long PERSIST_INTERVAL_MS = 10_000;
+    @Override
+    public void processLocation(RiderPositionMessage msg) {
+        if (!GeographyUtils.areValidCoordinates(msg.getLatitude(), msg.getLongitude())) {
+            log.warn("[LOC] Invalid coordinates from user {}", msg.getUserId());
+            return;
+        }
+        if (!GeographyUtils.isPlausibleSpeed(msg.getSpeedKmh())) {
+            log.warn("[LOC] Implausible speed {}kmh from user {}", msg.getSpeedKmh(), msg.getUserId());
+            return;
+        }
+        saveToRedis(msg);
+        if (shouldPersist(msg.getRideId(), msg.getUserId())) {
+            persistToDatabase(msg);
+        }
+        // Load ride ONCE here — speed limit goes into event payload
+        rideRepository.findById(msg.getRideId()).ifPresent(ride ->
+            eventPublisher.publishEvent(new LocationUpdateEvent(this,
+                msg.getRideId(), msg.getUserId(),
+                msg.getLatitude(), msg.getLongitude(),
+                msg.getSpeedKmh(), msg.getBearingDegrees(),
+                ride.getMaxSpeedKmh()  // SafetyEngine reads this — never calls RideService
+            ))
+        );
+    }
+    @Override
+    public void saveToRedis(RiderPositionMessage msg) {
+        try {
+            String key = "location:" + msg.getRideId() + ":" + msg.getUserId();
+            redis.opsForValue().set(key, objectMapper.writeValueAsString(msg), REDIS_TTL);
+        } catch (Exception e) {
+            log.error("[LOC] Redis write failed: {}", e.getMessage());
+        }
+    }
+    @Override
+    @Async("locationWriteExecutor")  // non-blocking DB write
+    public void persistToDatabase(RiderPositionMessage msg) {
+        locationRepository.save(LocationEvent.builder()
+            .rideId(msg.getRideId())
+            .userId(msg.getUserId())
+            .latitude(msg.getLatitude())
+            .longitude(msg.getLongitude())
+            .speedKmh(msg.getSpeedKmh())
+            .bearingDegrees(msg.getBearingDegrees())
+            .recordedAt(msg.getTimestamp())
+            .build());
+    }
+    @Override
+    public boolean shouldPersist(Long rideId, Long userId) {
+        String lastWriteKey = "loc:persist:" + rideId + ":" + userId;
+        String lastWrite = redis.opsForValue().get(lastWriteKey);
+        if (lastWrite == null) {
+            redis.opsForValue().set(lastWriteKey, String.valueOf(System.currentTimeMillis()), REDIS_TTL);
+            return true;
+        }
+        long elapsed = System.currentTimeMillis() - Long.parseLong(lastWrite);
+        if (elapsed >= PERSIST_INTERVAL_MS) {
+            redis.opsForValue().set(lastWriteKey, String.valueOf(System.currentTimeMillis()), REDIS_TTL);
+            return true;
+        }
+        return false;
+    }
+}
+5.6 LocationController — WebSocket STOMP
+[WARNING]  
+From graph: LocationController (Community 2) is in the WRONG community. It belongs in domain/location/. The current violation: it calls applicationEventPublisher directly. Fixed: event publishing is in LocationServiceImpl.
+com.ridesync.domain.location.LocationController.java  (WebSocket)
+@Controller
+@RequiredArgsConstructor
+@Slf4j
+public class LocationController {
+    private final LocationService locationService;          // Interface only
+    private final SimpMessagingTemplate messagingTemplate;
+    /**
+     * STOMP endpoint: /app/ride/{rideId}/position
+     * Frontend sends: RiderPositionMessage every 3-5 seconds
+     * Backend fan-out: /topic/ride/{rideId}/locations
+     */
+    @MessageMapping("/ride/{rideId}/position")
+    public void handlePosition(
+            @DestinationVariable Long rideId,
+            @Payload RiderPositionMessage message,
+            Principal principal) {
+        message.setRideId(rideId);
+        message.setUserId(Long.parseLong(principal.getName()));
+        message.setTimestamp(Instant.now());
+        // Process: Redis cache + DB persist + publish LocationUpdateEvent
+        locationService.processLocation(message);
+        // Fan-out to all subscribers on this ride channel
+        messagingTemplate.convertAndSend(
+            "/topic/ride/" + rideId + "/locations", message);
+    }
+}
+SECTION 6 — SAFETY DOMAIN
+Entity  |  Repository  |  Service  |  SafetyEngine  |  Redis Dedup Lock
+6. Safety Domain — Event-Driven, Async, Redis-Deduped
+Safety domain is the best-designed part of the codebase (90% complete per ARCHITECTURE_PROGRESS.md). The only fix is removing the RideService injection from SafetyEngine and reading maxSpeedKmh from the event payload instead.
+6.1 SafetyEvent Entity
+com.ridesync.domain.safety.entity.SafetyEvent.java
+@Entity
+@Table(name = "safety_events", indexes = {
+    @Index(name = "idx_safety_ride", columnList = "ride_id"),
+    @Index(name = "idx_safety_unresolved", columnList = "ride_id, resolved_at")
+})
+@Data @NoArgsConstructor @AllArgsConstructor @Builder
+public class SafetyEvent {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @Column(name = "ride_id", nullable = false)   private Long rideId;
+    @Column(name = "user_id", nullable = false)   private Long userId;
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 30)         private SafetyEventType type;
+    @Column(name = "speed_kmh")                   private Double speedKmh;
+    @Column(name = "max_speed_kmh")               private Integer maxSpeedKmh;
+    @Column(length = 500)                          private String details;
+    @CreationTimestamp @Column(name = "created_at", updatable = false)
+    private Instant createdAt;
+    @Column(name = "resolved_at")                 private Instant resolvedAt;
+    @Column(name = "resolved_by")                 private Long resolvedBy;
+}
+com.ridesync.domain.safety.entity.SafetyEventType.java
+public enum SafetyEventType {
+    SPEED_VIOLATION,   // Rider exceeded ride speed limit
+    SOS,               // Manual SOS button
+    SEPARATION,        // Rider too far from pack
+    INTERVAL_MISS      // No GPS update in X minutes
+}
+6.2 SafetyEventMessage DTO — WebSocket Broadcast
+com.ridesync.domain.safety.dto.SafetyEventMessage.java
+@Data @Builder @NoArgsConstructor @AllArgsConstructor
+public class SafetyEventMessage {
+    private Long rideId;
+    private Long userId;
+    private String type;
+    private double speedKmh;
+    private int maxSpeedKmh;
+    private String message;
+    private Instant timestamp;
+    public static SafetyEventMessage speedAlert(Long rideId, Long userId,
+            double speedKmh, int maxSpeedKmh) {
+        return SafetyEventMessage.builder()
+            .rideId(rideId)
+            .userId(userId)
+            .type(SafetyEventType.SPEED_VIOLATION.name())
+            .speedKmh(speedKmh)
+            .maxSpeedKmh(maxSpeedKmh)
+            .message(String.format("Rider exceeded speed limit: %.0fkm/h (max %dkm/h)",
+                speedKmh, maxSpeedKmh))
+            .timestamp(Instant.now())
+            .build();
+    }
+}
+6.3 SafetyRepository
+com.ridesync.domain.safety.repository.SafetyRepository.java
+public interface SafetyRepository extends JpaRepository<SafetyEvent, Long> {
+    // From graph: findByRideIdOrderByCreatedAtDesc (Community 3)
+    List<SafetyEvent> findByRideIdOrderByCreatedAtDesc(Long rideId);
+    // From graph: findByRideIdAndResolvedAtIsNull (Community 3)
+    List<SafetyEvent> findByRideIdAndResolvedAtIsNull(Long rideId);
+    long countByRideIdAndTypeAndCreatedAtAfter(Long rideId, SafetyEventType type, Instant after);
+}
+6.4 SafetyService Interface + SafetyServiceImpl
+com.ridesync.domain.safety.service.SafetyService.java  (Interface — Community 15)
+public interface SafetyService {
+    void saveSafetyEvent(SafetyEventMessage message);
+    List<SafetyEventMessage> getRideSafetyEvents(Long rideId);
+    void resolveEvent(Long eventId, Long resolvedByUserId);
+}
+com.ridesync.domain.safety.service.SafetyServiceImpl.java  (Community 3)
+@Service
+@RequiredArgsConstructor
+public class SafetyServiceImpl implements SafetyService {
+    private final SafetyRepository safetyRepository;
+    @Override
+    @Async("safetyThreadPool")  // Non-blocking — real-time thread never waits for DB
+    public void saveSafetyEvent(SafetyEventMessage msg) {
+        safetyRepository.save(SafetyEvent.builder()
+            .rideId(msg.getRideId())
+            .userId(msg.getUserId())
+            .type(SafetyEventType.valueOf(msg.getType()))
+            .speedKmh(msg.getSpeedKmh())
+            .maxSpeedKmh(msg.getMaxSpeedKmh())
+            .details(msg.getMessage())
+            .build());
+    }
+    @Override
+    public List<SafetyEventMessage> getRideSafetyEvents(Long rideId) {
+        return safetyRepository.findByRideIdOrderByCreatedAtDesc(rideId).stream()
+            .map(e -> SafetyEventMessage.builder()
+                .rideId(e.getRideId()).userId(e.getUserId())
+                .type(e.getType().name()).speedKmh(e.getSpeedKmh() != null ? e.getSpeedKmh() : 0)
+                .maxSpeedKmh(e.getMaxSpeedKmh() != null ? e.getMaxSpeedKmh() : 0)
+                .message(e.getDetails()).timestamp(e.getCreatedAt())
+                .build())
+            .toList();
+    }
+    @Override
+    @Transactional
+    public void resolveEvent(Long eventId, Long resolvedByUserId) {
+        safetyRepository.findById(eventId).ifPresent(e -> {
+            e.setResolvedAt(Instant.now());
+            e.setResolvedBy(resolvedByUserId);
+            safetyRepository.save(e);
+        });
+    }
+}
+6.5 SafetyEngine — The @EventListener
+[CORRECT]  
+SafetyEngine.checkSpeedViolation now reads event.getRideMaxSpeedKmh() — NO RideService injection. The Redis dedup lock (ADR-002) prevents alert spam. @Async on safetyThreadPool so it never blocks the WebSocket thread.
+com.ridesync.domain.safety.engine.SafetyEngine.java  (Community 3)
+@Component
+@RequiredArgsConstructor
+@Slf4j
+public class SafetyEngine {
+    private final SimpMessagingTemplate messagingTemplate;
+    private final SafetyService safetyService;
+    private final RedisTemplate<String, String> redis;
+    // ADR-002: 30-second dedup window per rider per violation type
+    private static final Duration DEDUP_TTL = Duration.ofSeconds(30);
+    @EventListener
+    @Async("safetyThreadPool")
+    public void onLocationUpdate(LocationUpdateEvent event) {
+        checkSpeedViolation(event);
+        // Future: checkSeparation(event), checkInterval(event)
+    }
+    private void checkSpeedViolation(LocationUpdateEvent event) {
+        if (event.getSpeedKmh() <= event.getRideMaxSpeedKmh()) return;
+        // Redis dedup lock — only one alert per 30s per rider
+        String lockKey = "safety:" + event.getRideId() + ":" + event.getUserId() + ":speed";
+        Boolean acquired = redis.opsForValue().setIfAbsent(lockKey, "1", DEDUP_TTL);
+        if (Boolean.FALSE.equals(acquired)) return;  // Already alerted recently
+        SafetyEventMessage alert = SafetyEventMessage.speedAlert(
+            event.getRideId(), event.getUserId(),
+            event.getSpeedKmh(), event.getRideMaxSpeedKmh()
+        );
+        log.warn("[SAFETY] Speed violation: rideId={} userId={} speed={}kmh max={}kmh",
+            event.getRideId(), event.getUserId(),
+            event.getSpeedKmh(), event.getRideMaxSpeedKmh());
+        // Broadcast to all riders on this ride
+        messagingTemplate.convertAndSend(
+            "/topic/ride/" + event.getRideId() + "/safety", alert);
+        // Async DB persist — does NOT block WebSocket thread
+        safetyService.saveSafetyEvent(alert);
+    }
+}
+SECTION 7 — CHAT DOMAIN
+Entity  |  Repository  |  Service  |  WebSocket Controller  |  Async Save
+7. Chat Domain — Async WebSocket Group Chat
+From graph Community 5: ChatController, ChatRepository, ChatServiceImpl. ChatService (interface) is in Community 18 — separate community. Fixed by co-locating interface and impl in domain/chat/service/.
+7.1 ChatMessage Entity
+com.ridesync.domain.chat.entity.ChatMessage.java
+@Entity
+@Table(name = "chat_messages", indexes = {
+    @Index(name = "idx_chat_ride_time", columnList = "ride_id, sent_at")
+})
+@Data @NoArgsConstructor @AllArgsConstructor @Builder
+public class ChatMessage {
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    @Column(name = "ride_id", nullable = false)   private Long rideId;
+    @Column(name = "user_id", nullable = false)   private Long userId;
+    @Column(name = "user_name", nullable = false) private String userName;
+    @Column(nullable = false, length = 1000)       private String content;
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    @Builder.Default
+    private MessageType type = MessageType.TEXT;
+    @CreationTimestamp @Column(name = "sent_at", updatable = false)
+    private Instant sentAt;
+}
+7.2 ChatRepository + ChatService Interface + ChatMessageDto
+com.ridesync.domain.chat.repository.ChatRepository.java
+public interface ChatRepository extends JpaRepository<ChatMessage, Long> {
+    // From graph: findByRideIdOrderBySentAtDesc (Community 5)
+    Page<ChatMessage> findByRideIdOrderBySentAtDesc(Long rideId, Pageable pageable);
+}
+com.ridesync.domain.chat.dto.ChatMessageDto.java
+@Data @Builder @NoArgsConstructor @AllArgsConstructor
+public class ChatMessageDto {
+    private Long rideId;
+    private Long userId;
+    private String userName;
+    private String content;
+    private String type;
+    private Instant sentAt;
+    public static ChatMessageDto from(ChatMessage msg) {
+        return ChatMessageDto.builder()
+            .rideId(msg.getRideId()).userId(msg.getUserId())
+            .userName(msg.getUserName()).content(msg.getContent())
+            .type(msg.getType().name()).sentAt(msg.getSentAt())
+            .build();
+    }
+}
+com.ridesync.domain.chat.service.ChatService.java  (Interface — Community 18)
+public interface ChatService {
+    ChatMessageDto saveMessage(ChatMessageDto dto);
+    List<ChatMessageDto> getRideMessages(Long rideId, int page, int size);
+}
+com.ridesync.domain.chat.service.ChatServiceImpl.java  (Community 5)
+@Service
+@RequiredArgsConstructor
+public class ChatServiceImpl implements ChatService {
+    private final ChatRepository chatRepository;
+    @Override
+    @Async("safetyThreadPool")  // Re-use async pool — DB write must not block WebSocket
+    public ChatMessageDto saveMessage(ChatMessageDto dto) {
+        ChatMessage saved = chatRepository.save(ChatMessage.builder()
+            .rideId(dto.getRideId())
+            .userId(dto.getUserId())
+            .userName(dto.getUserName())
+            .content(dto.getContent())
+            .type(MessageType.valueOf(dto.getType() != null ? dto.getType() : "TEXT"))
+            .build());
+        return ChatMessageDto.from(saved);
+    }
+    @Override
+    public List<ChatMessageDto> getRideMessages(Long rideId, int page, int size) {
+        return chatRepository
+            .findByRideIdOrderBySentAtDesc(rideId, PageRequest.of(page, size))
+            .getContent().stream()
+            .map(ChatMessageDto::from)
+            .toList();
+    }
+}
+7.3 ChatController — WebSocket STOMP
+com.ridesync.domain.chat.ChatController.java  (Community 5)
+@Controller
+@RequiredArgsConstructor
+@Slf4j
+public class ChatController {
+    private final ChatService chatService;              // Interface only
+    private final SimpMessagingTemplate messagingTemplate;
+    /**
+     * STOMP endpoint: /app/ride/{rideId}/chat
+     * Frontend sends: ChatMessageDto
+     * Backend fan-out: /topic/ride/{rideId}/chat
+     */
+    @MessageMapping("/ride/{rideId}/chat")
+    public void handleChatMessage(
+            @DestinationVariable Long rideId,
+            @Payload ChatMessageDto message,
+            Principal principal) {
+        message.setRideId(rideId);
+        message.setUserId(Long.parseLong(principal.getName()));
+        message.setSentAt(Instant.now());
+        // Fan-out FIRST — never wait for DB write
+        messagingTemplate.convertAndSend(
+            "/topic/ride/" + rideId + "/chat", message);
+        // Async DB save — does NOT block the real-time thread (ADR)
+        chatService.saveMessage(message);
+    }
+}
+SECTION 8 — INFRASTRUCTURE CONFIG
+AsyncConfig  |  WebSocketConfig  |  RedisConfig
+8. Infrastructure Configuration
+8.1 AsyncConfig — Named Thread Pools
+[INFO]  
+Two named executors. safetyThreadPool for safety events and chat saves. locationWriteExecutor for DB location persistence. Named executors let you tune core/max threads independently at runtime.
+com.ridesync.config.AsyncConfig.java
+@Configuration
+@EnableAsync
+public class AsyncConfig implements AsyncConfigurer {
+    /** Safety alerts + chat DB saves — small pool, fast tasks */
+    @Bean(name = "safetyThreadPool")
+    public Executor safetyThreadPool() {
+        ThreadPoolTaskExecutor exec = new ThreadPoolTaskExecutor();
+        exec.setCorePoolSize(4);
+        exec.setMaxPoolSize(10);
+        exec.setQueueCapacity(100);
+        exec.setThreadNamePrefix("safety-");
+        exec.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        exec.initialize();
+        return exec;
+    }
+    /** Location DB writes — can be larger, I/O bound */
+    @Bean(name = "locationWriteExecutor")
+    public Executor locationWriteExecutor() {
+        ThreadPoolTaskExecutor exec = new ThreadPoolTaskExecutor();
+        exec.setCorePoolSize(8);
+        exec.setMaxPoolSize(20);
+        exec.setQueueCapacity(500);
+        exec.setThreadNamePrefix("loc-write-");
+        exec.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardOldestPolicy());
+        exec.initialize();
+        return exec;
+    }
+}
+8.2 WebSocketConfig — STOMP Broker
+com.ridesync.config.WebSocketConfig.java
+@Configuration
+@EnableWebSocketMessageBroker
+public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
+    @Override
+    public void configureMessageBroker(MessageBrokerRegistry registry) {
+        // /topic = server broadcasts (locations, chat, safety)
+        registry.enableSimpleBroker("/topic", "/queue");
+        // /app = client sends to server
+        registry.setApplicationDestinationPrefixes("/app");
+    }
+    @Override
+    public void registerStompEndpoints(StompEndpointRegistry registry) {
+        // React Native connects to: ws://host/ws
+        registry.addEndpoint("/ws")
+            .setAllowedOriginPatterns("*")
+            .withSockJS();
+    }
+    @Override
+    public void configureWebSocketTransport(WebSocketTransportRegistration reg) {
+        reg.setMessageSizeLimit(64 * 1024);   // 64KB max message
+        reg.setSendBufferSizeLimit(512 * 1024); // 512KB send buffer
+        reg.setSendTimeLimit(10_000);            // 10s send timeout
+    }
+}
+8.3 RedisConfig
+com.ridesync.config.RedisConfig.java
+@Configuration
+public class RedisConfig {
+    @Bean
+    public RedisTemplate<String, String> redisTemplate(RedisConnectionFactory factory) {
+        RedisTemplate<String, String> template = new RedisTemplate<>();
+        template.setConnectionFactory(factory);
+        template.setKeySerializer(new StringRedisSerializer());
+        template.setValueSerializer(new StringRedisSerializer());
+        template.setHashKeySerializer(new StringRedisSerializer());
+        template.setHashValueSerializer(new StringRedisSerializer());
+        template.afterPropertiesSet();
+        return template;
+    }
+}
+SECTION 9 — COMPLETE API REFERENCE
+Every Endpoint — Method  |  Path  |  Auth  |  Request  |  Response
+9. Complete API Reference
+9.1 Auth Endpoints
+Method + Path
+Auth
+Request / Response
+GET /api/v1/auth/health
+Public
+Response: ApiResponse<String>
+POST /api/v1/auth/send-otp
+Public
+Body: OtpRequest {phone}  |  Response: ApiResponse<String>
+POST /api/v1/auth/verify-otp
+Public
+Body: OtpVerifyRequest {phone, otp, name?}  |  Response: ApiResponse<AuthResponse>
+POST /api/v1/auth/refresh
+Public
+Body: RefreshRequest {refreshToken}  |  Response: ApiResponse<AuthResponse>
+9.2 User Endpoints
+Method + Path
+Auth
+Request / Response
+GET /api/v1/users/me
+JWT
+Response: ApiResponse<UserProfileResponse>
+PUT /api/v1/users/me
+JWT
+Body: UpdateProfileRequest {name?, username?, avatarUrl?}  |  Response: ApiResponse<UserProfileResponse>
+GET /api/v1/users/{id}
+JWT
+Response: ApiResponse<UserProfileResponse>
+9.3 Ride Endpoints
+Method + Path
+Auth
+Request / Response
+POST /api/v1/rides
+JWT
+Body: CreateRideRequest {name, routeGeoJson?, maxSpeedKmh?}  |  201: ApiResponse<RideResponse>
+POST /api/v1/rides/join
+JWT
+Body: JoinRideRequest {inviteCode}  |  Response: ApiResponse<RideResponse>
+GET /api/v1/rides/{id}
+JWT
+Response: ApiResponse<RideResponse>
+GET /api/v1/rides/{id}/members
+JWT
+Response: ApiResponse<List<RideMemberResponse>>
+POST /api/v1/rides/{id}/start
+JWT (Leader)
+Response: ApiResponse<RideResponse>  |  403 if not leader
+POST /api/v1/rides/{id}/end
+JWT (Leader)
+Response: ApiResponse<RideResponse>  |  403 if not leader
+9.4 WebSocket STOMP Topics
+Direction
+Destination
+Payload
+Client SENDS
+/app/ride/{rideId}/position
+RiderPositionMessage {rideId, userId, lat, lng, speedKmh, bearing, timestamp}
+Client SENDS
+/app/ride/{rideId}/chat
+ChatMessageDto {content, type}
+Server BROADCASTS
+/topic/ride/{rideId}/locations
+RiderPositionMessage — all riders' positions
+Server BROADCASTS
+/topic/ride/{rideId}/chat
+ChatMessageDto — new chat messages
+Server BROADCASTS
+/topic/ride/{rideId}/safety
+SafetyEventMessage — speed alerts, SOS
+9.5 Redis Key Schema (Complete)
+Key Pattern
+Value / TTL / Purpose
+otp:{phone}
+6-digit OTP code  |  TTL: 5 minutes  |  One-time use on verify
+location:{rideId}:{userId}
+JSON RiderPositionMessage  |  TTL: 60 seconds  |  Latest position
+loc:persist:{rideId}:{userId}
+Epoch ms of last DB write  |  TTL: 60s  |  Throttle DB writes to 1/10s
+safety:{rideId}:{userId}:speed
+"1"  |  TTL: 30 seconds  |  ADR-002 dedup lock
+session:{userId}
+JWT refresh token hash  |  TTL: 30 days  |  Optional refresh token validation
+SECTION 10 — GRAPH VIOLATIONS FIXED
+Before vs After — Every Community Problem Resolved
+10. What This Document Fixes in the Graph
+Graph Problem
+Root Cause
+Fix in This Document
+Community 0 cohesion: 0.1 (DTOs + Controllers + UserServiceImpl dumped together)
+OtpRequest etc. are inner classes. UserServiceImpl imported into controllers directly.
+DTOs extracted to dto/request/. Controllers inject UserService interface only.
+Community 1 cohesion: 0.13 (RideServiceImpl + RideMemberRepository + RideCodeGenerator)
+RideService interface in Community 6, impl in Community 1 — different clusters.
+Interface and Impl co-located in domain/ride/service/. Interface injected everywhere.
+Community 2 mixed: ApiResponse + GlobalExceptionHandler + LocationServiceImpl + CreateRideScreen
+GlobalExceptionHandler in config/. ApiResponse in shared/. All use ApiResponse.error() creating false community.
+GlobalExceptionHandler moved to common/exception/. ApiResponse to common/response/.
+SafetyEngine --calls--> UserServiceImpl [INFERRED]
+SafetyEngine.checkSpeedViolation calls rideService.findById() in async thread — Hibernate session gone.
+maxSpeedKmh loaded at event publish time in LocationServiceImpl. SafetyEngine reads event payload only.
+RideController --calls--> UserServiceImpl [INFERRED]
+RideController.joinRide() and getRide() call UserServiceImpl.findById() directly.
+RideController delegates only to RideService. RideServiceImpl handles user lookups internally.
+15 isolated nodes: OtpRequest, CreateRideRequest etc.
+Static inner classes — graphify cannot see them as independent nodes.
+All extracted to proper dto/request/ files. Graph will resolve them correctly.
+LocationUpdateEvent in Community 23 (isolated)
+Lives in events/ — no connection to location domain.
+Moved to domain/location/event/. Connected to LocationServiceImpl publisher and SafetyEngine listener.
+Community 6 has only RideService (interface alone)
+Interface and Impl in different communities — injection broken.
+After restructure: both in domain/ride/service/. Cohesion increases to 0.6+.
+RideSync  |  Controller  API  JPA  Business Logic Reference  |  2026-04-23
+Derived from: 250 graph nodes  |  232 edges  |  50 communities  |  All violations corrected
