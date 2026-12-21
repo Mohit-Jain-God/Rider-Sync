@@ -15,13 +15,25 @@ A React Native and Spring Boot engineering project built around a simple questio
 ![Redis](https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis&logoColor=white)
 ![Mapbox](https://img.shields.io/badge/Mapbox-101827?style=for-the-badge&logo=mapbox)
 
-[Architecture](#system-architecture) · [Key features](#key-features) · [Getting started](#getting-started) · [Security](SECURITY_SETUP.md) · [About the developer](https://github.com/Mohit-Jain-God)
+[Architecture deep dive](docs/ARCHITECTURE.md) · [System diagram](#system-architecture) · [Key features](#key-features) · [Getting started](#getting-started) · [Security](SECURITY_SETUP.md) · [About the developer](https://github.com/Mohit-Jain-God)
 
 </div>
 
 ## The problem
 
 On a group ride, riders can lose track of one another, take different routes, or lose connectivity. RiderSync brings navigation and group coordination together, with live positions, a shared route and safety-related alerts.
+
+## Why the engineering is interesting
+
+| Design | Implementation |
+| --- | --- |
+| **Fan-out-first telemetry** | Authenticated GPS events are broadcast to the ride before async location-history persistence. |
+| **Independent rider navigation** | Each phone requests a personal route from its GPS position using sampled waypoints from the leader's shared route; maneuvers and voice guidance run locally. |
+| **Hot state / historical state** | Redis caches latest positions; ride-scoped Redis counters select every fifth event for database history by default. |
+| **Resilient delivery paths** | STOMP subscription replay, bounded send queue, background HTTP telemetry and per-ride offline batch upload. |
+| **Event-driven safety** | Async location events trigger speed checks with Redis anti-spam locking; group SOS and hazards use ride-scoped messages. |
+
+**[Read the full architecture, sequence diagrams, trade-offs and code references →](docs/ARCHITECTURE.md)**
 
 ## Key features
 
@@ -33,7 +45,8 @@ On a group ride, riders can lose track of one another, take different routes, or
 | Temporary network loss | Local telemetry queue with retry on reconnection |
 | SOS and road hazards | Location-based group alerts and map annotations |
 | GPS quality filtering | Accuracy checks and geospatial calculations using Turf.js |
-| Backend telemetry | Redis caching and deduplication alongside relational persistence |
+| Backend telemetry | Redis live state, sampled history and asynchronous location/safety processing |
+| Ride lifecycle and feed | Invite-code joining, leader-controlled ride state, archive and community-feed components |
 
 ## System architecture
 
